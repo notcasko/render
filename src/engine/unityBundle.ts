@@ -1,6 +1,6 @@
 import { load } from 'unity-asset-reader';
 import { decodeImage, initTexture } from 'unity-asset-reader-texture';
-import { RenderEntry, LogCallback, BoneBranchInfo } from './types';
+import { RenderEntry, LogCallback, BoneBranchInfo, RootInfo, ClipSummary } from './types';
 
 let isTextureInit = false;
 async function ensureTextureInit() {
@@ -65,8 +65,13 @@ export interface PreparedBundleData {
   defaultTexture: DecodedTexture | null;
   pathMap: Map<number, string>;
   rootCounts: Map<string, number>;
+  rootInfos?: RootInfo[];
+  clipSummaries?: ClipSummary[];
   assetsByPid: Map<bigint, any>;
   boneBranches: BoneBranchInfo[];
+  bundleType?: 'combat_file' | 'np_with_combat' | 'np_only';
+  bundleTypeLabel?: string;
+  hasBattleClips?: boolean;
 }
 
 export function decodedTextureToDataUrl(texture: DecodedTexture): string {
@@ -81,6 +86,276 @@ export function decodedTextureToDataUrl(texture: DecodedTexture): string {
   ctx.putImageData(imgData, 0, 0);
   texture.dataUrl = canvas.toDataURL('image/png');
   return texture.dataUrl;
+}
+
+export function getFriendlyBoneBranchLabel(name: string): string {
+  const lower = name.toLowerCase();
+  let tag = lower.replace(/^joint_?/, '').replace(/_(all|root|base|hip|scale|rot|main|pos)$/, '');
+  if (!tag) tag = lower;
+
+  // 1. Specific known servant sub-entities
+  if (tag === 'zbr' || tag === 'zzbr') return `${name} (Zanzaburo)`;
+  if (tag === 'okn') return `${name} (Okuni)`;
+  if (tag === 'mok') return `${name} (MOK / Komachi)`;
+  if (tag === 'mot') return `${name} (MOT / Suitor)`;
+  if (tag === 'robot') return `${name} (Flight Unit / Robot)`;
+  if (tag.includes('boardside')) return `${name} (Flight Unit Board)`;
+  if (tag.includes('rd_body') || tag.includes('ryoma')) return `${name} (Ryoma)`;
+  if (tag.includes('bl_body') || tag.includes('oryo')) return `${name} (Oryo)`;
+  if (tag === 'both') return `${name} (Ryoma & Oryo)`;
+  if (lower.includes('another')) return `${name} (Sub-Rig Another)`;
+  const subRigMatch = name.match(/^joint_?(?:hip|body|char)_([a-z0-9]+)$/i);
+  if (subRigMatch && !/^(all|root|base|hip|scale|rot|main|pos|skin|wait|yoko[a-z0-9]*|hogu.*)$/i.test(subRigMatch[1])) {
+    const suf = subRigMatch[1].length <= 3 ? subRigMatch[1].toUpperCase() : subRigMatch[1].replace(/^\w/, (c) => c.toUpperCase());
+    return `${name} (Sub-Rig ${suf})`;
+  }
+  if (lower.includes('fox')) return `${name} (Giant Fox)`;
+  if (tag === 'reverse') return `${name} (Character Front / Reverse)`;
+  if (tag === 'hanten' || tag === 'char_pos') return `${name} (Character Base)`;
+
+  // 2. Weapons & Combat Gear
+  if (lower.includes('shield')) return `${name} (Shield)`;
+  if (lower.includes('sword') || lower.includes('katana') || lower.includes('blade') || lower.includes('saber')) return `${name} (Sword)`;
+  if (lower.includes('gun') || lower.includes('rifle') || lower.includes('cannon') || lower.includes('pistol')) return `${name} (Gun)`;
+  if (lower.includes('bow') || lower.includes('arrow')) return `${name} (Bow / Arrow)`;
+  if (lower.includes('spear') || lower.includes('lance') || lower.includes('halberd')) return `${name} (Spear)`;
+  if (lower.includes('weapon')) return `${name} (Weapon)`;
+
+  // 3. Anatomy & Features
+  if (lower.includes('wing') || lower.includes('feather')) return `${name} (Wings)`;
+  if (lower.includes('tail')) return `${name} (Tail)`;
+  if (lower.includes('horn')) return `${name} (Horns)`;
+  if (lower.includes('ear')) return `${name} (Ears)`;
+  if (lower.includes('hair')) return `${name} (Hair)`;
+  if (lower.includes('head')) return `${name} (Head)`;
+  if (lower.includes('face') || lower.includes('eye') || lower.includes('mouth')) return `${name} (Facial)`;
+  if (lower.includes('hand') || lower.includes('finger') || lower.includes('arm')) return `${name} (Arms / Hands)`;
+  if (lower.includes('leg') || lower.includes('foot') || lower.includes('knee')) return `${name} (Legs / Feet)`;
+
+  // 4. Props, Vehicles, Scenery
+  if (lower.includes('tanklorry')) return `${name} (Tanker Truck)`;
+  if (lower.includes('tekkotsu')) return `${name} (Steel Frame)`;
+  if (lower.includes('kanban')) return `${name} (Signboard)`;
+  if (lower.includes('wood')) return `${name} (Wood Props)`;
+  if (lower.includes('kamikuzu')) return `${name} (Paper Debris)`;
+  if (lower.includes('kasa') || lower.includes('umbrella')) return `${name} (Umbrella)`;
+  if (lower.includes('huda') || lower.includes('ofuda') || lower.includes('charm')) return `${name} (Talismans / Charms)`;
+  if (lower.includes('cloud')) return `${name} (Cloud)`;
+  if (lower.includes('rock') || lower.includes('stone')) return `${name} (Rock / Terrain)`;
+  if (lower.includes('chair') || lower.includes('throne')) return `${name} (Chair / Throne)`;
+
+  // 5. Clothing & Costume
+  if (lower.includes('cape') || lower.includes('cloak')) return `${name} (Cape)`;
+  if (lower.includes('cloth') || lower.includes('dress') || lower.includes('skirt') || lower.includes('robe') || lower.includes('kimono')) return `${name} (Clothing)`;
+  if (lower.includes('ribbon') || lower.includes('frill') || lower.includes('belt') || lower.includes('scarf')) return `${name} (Accessory)`;
+  if (lower.includes('hat') || lower.includes('crown') || lower.includes('helmet') || lower.includes('mask')) return `${name} (Headgear)`;
+
+  // 6. FX & Magic
+  if (lower.includes('flamehalo') || lower.includes('flame') || lower.includes('fire')) return `${name} (Flames / Halo)`;
+  if (lower.includes('beam') || lower.includes('laser')) return `${name} (Beam)`;
+  if (lower.includes('ef') || lower.includes('effect') || lower.includes('aura') || lower.includes('magic')) return `${name} (VFX / Effect)`;
+
+  // 7. General Fallback: Clean Title Case formatting
+  const clean = tag.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase());
+  return `${name} (${clean})`;
+}
+
+export function extractClipTiming(clip: any): { duration: number; totalFrames: number; sampleRate: number } {
+  const clipData = clip?.data || clip;
+  const sampleRate = clipData?.sampleRate || 30.0;
+  let duration = 0.0;
+
+  if (clipData?.muscleClip) {
+    const startT = clipData.muscleClip.startTime || 0.0;
+    const stopT = clipData.muscleClip.stopTime || 0.0;
+    duration = Math.max(0.0, stopT - startT);
+  }
+
+  const rawClipData = clipData?.muscleClip?.clip?.data;
+  if (rawClipData?.streamedClip?.data) {
+    const rawData = rawClipData.streamedClip.data;
+    const u32 = new Uint32Array(rawData);
+    const view = new DataView(u32.buffer, u32.byteOffset, u32.byteLength);
+    let offset = 0;
+    let maxTime = -Infinity;
+    while (offset < view.byteLength) {
+      const time = view.getFloat32(offset, true);
+      const numKeys = view.getInt32(offset + 4, true);
+      offset += 8 + numKeys * 20;
+      if (Number.isFinite(time) && time > maxTime) maxTime = time;
+    }
+    if (maxTime > -Infinity) {
+      const startT = clipData.muscleClip?.startTime || 0.0;
+      duration = Math.max(duration, maxTime - startT);
+    }
+  }
+
+  if (rawClipData?.denseClip) {
+    const dense = rawClipData.denseClip;
+    const frameCount = dense.frameCount || 0;
+    const dSampleRate = dense.sampleRate || 30.0;
+    const beginTime = dense.beginTime || 0.0;
+    const startT = clipData.muscleClip?.startTime || 0.0;
+    if (frameCount > 0 && dSampleRate > 0) {
+      duration = Math.max(duration, beginTime + (frameCount - 1) / dSampleRate - startT);
+    }
+  }
+
+  const totalFrames = duration > 0 ? Math.max(1, Math.round(duration * sampleRate)) : 0;
+  return { duration, totalFrames, sampleRate };
+}
+
+export function extractEntrySubmeshTexNames(
+  smr: any,
+  decodedTextures: Map<string, DecodedTexture>,
+  byId: Map<bigint, any>
+): string[] {
+  const mats: any[] = smr?.data?.materials || [];
+  const out: string[] = [];
+  for (const matRef of mats) {
+    let foundName = '';
+    if (matRef?.m_PathID) {
+      const mat = byId.get(matRef.m_PathID);
+      if (mat?.data?.savedProperties?.texEnvs) {
+        for (const [propName, propVal] of mat.data.savedProperties.texEnvs) {
+          if (propName === '_MainTex' || !foundName) {
+            if (propVal.texture?.m_PathID) {
+              const texAsset = byId.get(propVal.texture.m_PathID);
+              if (texAsset && decodedTextures.has(texAsset.name.toLowerCase())) {
+                foundName = texAsset.name;
+                if (propName === '_MainTex') break;
+              }
+            }
+          }
+        }
+      }
+    }
+    out.push(foundName);
+  }
+  return out;
+}
+
+export function resolveEntrySubmeshTexture(
+  entry: RenderEntry,
+  subIdx: number,
+  fallbackTex: DecodedTexture,
+  decodedTextures: Map<string, DecodedTexture>,
+  byId: Map<bigint, any>,
+  skipTwinInheritance: boolean = false
+): { texture: DecodedTexture; label: string } {
+  const smr = entry.smrAsset;
+  const matRef = smr.data.materials?.[subIdx] || smr.data.materials?.[0];
+  let ownMatName = '';
+  let foundTex: DecodedTexture | null = null;
+  let foundProp = '';
+
+  if (matRef?.m_PathID) {
+    const mat = byId.get(matRef.m_PathID);
+    if (mat) {
+      ownMatName = mat.name || '';
+      if (mat.data?.savedProperties?.texEnvs) {
+        for (const [propName, propVal] of mat.data.savedProperties.texEnvs) {
+          if (propName === '_MainTex' || !foundTex) {
+            if (propVal.texture?.m_PathID) {
+              const texAsset = byId.get(propVal.texture.m_PathID);
+              if (texAsset) {
+                const candidate = decodedTextures.get(texAsset.name.toLowerCase());
+                if (candidate) {
+                  foundTex = candidate;
+                  foundProp = propName;
+                  if (propName === '_MainTex') break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (foundTex) {
+    return { texture: foundTex, label: `${ownMatName} (${foundProp})` };
+  }
+
+  if (!skipTwinInheritance && entry.inheritedSubmeshTexNames && entry.inheritedSubmeshTexNames.length > 0) {
+    const inhName = entry.inheritedSubmeshTexNames[subIdx] || entry.inheritedSubmeshTexNames[0];
+    if (inhName) {
+      const inhTex = decodedTextures.get(inhName.toLowerCase());
+      if (inhTex) {
+        return { texture: inhTex, label: `twin (${inhName})` };
+      }
+    }
+  }
+
+  return { texture: fallbackTex, label: 'fallback' };
+}
+
+function assignTwinMaterialsToEntries(
+  entries: RenderEntry[],
+  decodedTextures: Map<string, DecodedTexture>,
+  byId: Map<bigint, any>
+) {
+  const perEntryTex = new Map<number, string[]>();
+  const byRoot = new Map<string, RenderEntry[]>();
+
+  for (const e of entries) {
+    const subTex = extractEntrySubmeshTexNames(e.smrAsset, decodedTextures, byId);
+    perEntryTex.set(e.index, subTex);
+    e.ownTextures = Array.from(new Set(subTex.filter(Boolean)));
+    const arr = byRoot.get(e.root) || [];
+    arr.push(e);
+    byRoot.set(e.root, arr);
+  }
+
+  const rootHasTex = new Map<string, boolean>();
+  const rootPidSig = new Map<string, string>();
+  const rootNameBoneSig = new Map<string, string>();
+  for (const [r, arr] of byRoot) {
+    rootHasTex.set(r, arr.some((e) => (e.ownTextures?.length || 0) > 0));
+    rootPidSig.set(r, arr.map((e) => String(e.meshAsset?.pathId ?? '')).filter(Boolean).sort().join('|'));
+    rootNameBoneSig.set(r, arr.map((e) => `${e.meshName}:${e.bonesCount}`).sort().join('|'));
+  }
+
+  for (const [r, arr] of byRoot) {
+    if (rootHasTex.get(r)) continue;
+    const pidSig = rootPidSig.get(r);
+    const sig = rootNameBoneSig.get(r);
+    // Prefer exact meshAsset PathID match first (handles bundles like 1102300 / 1101900 / 2501700 where multiple roots share meshName+bonesCount or differ by 1 bone), then fall back to meshName:bonesCount.
+    let candidateTwins = pidSig
+      ? Array.from(byRoot.entries()).filter(
+          ([otherR]) => otherR !== r && rootHasTex.get(otherR) && rootPidSig.get(otherR) === pidSig
+        )
+      : [];
+    if (candidateTwins.length === 0) {
+      candidateTwins = Array.from(byRoot.entries()).filter(
+        ([otherR]) => otherR !== r && rootHasTex.get(otherR) && rootNameBoneSig.get(otherR) === sig
+      );
+    }
+    const chosenTwinRoot = candidateTwins.find(([otherR]) => !otherR.startsWith('model'))?.[0] || candidateTwins[0]?.[0];
+
+    for (const e of arr) {
+      let twinEntry: RenderEntry | undefined;
+      if (chosenTwinRoot) {
+        const twinPool = byRoot.get(chosenTwinRoot)!;
+        twinEntry = twinPool.find((te) => te.meshAsset?.pathId === e.meshAsset?.pathId && te.bonesCount === e.bonesCount)
+          || twinPool.find((te) => te.meshAsset?.pathId !== undefined && te.meshAsset?.pathId === e.meshAsset?.pathId)
+          || twinPool.find((te) => te.meshName === e.meshName && te.bonesCount === e.bonesCount);
+      } else {
+        // Fallback entry-level match across any textured entry
+        twinEntry = entries.find(
+          (te) => te.root !== r && (te.ownTextures?.length || 0) > 0 && te.meshAsset?.pathId === e.meshAsset?.pathId && te.bonesCount === e.bonesCount
+        ) || entries.find(
+          (te) => te.root !== r && (te.ownTextures?.length || 0) > 0 && te.meshAsset?.pathId !== undefined && te.meshAsset?.pathId === e.meshAsset?.pathId
+        ) || entries.find(
+          (te) => te.root !== r && (te.ownTextures?.length || 0) > 0 && te.meshName === e.meshName && te.bonesCount === e.bonesCount
+        );
+      }
+      if (twinEntry) {
+        e.twinRoot = twinEntry.root;
+        e.inheritedSubmeshTexNames = perEntryTex.get(twinEntry.index) || [];
+      }
+    }
+  }
 }
 
 export function fullPathOfTransform(tr: any, byId: Map<bigint, any>): string {
@@ -104,6 +379,85 @@ export function rootTransform(tr: any, byId: Map<bigint, any>): any {
     cur = parent;
   }
   return cur;
+}
+
+export function discoverBoneBranchesFromSmrs(
+  smrs: any[],
+  assetsByPid: Map<bigint, any>,
+  rootName?: string
+): BoneBranchInfo[] {
+  const skipExact = new Set(['model', 'joint_all_Base', 'joint_all', 'joint_all_scale', 'joint_all_rot']);
+  const wrapperRe = /^joint_(?:all|body_all|character_all|reverse|hanten|root|pos)$|_pos$/i;
+  const entityRe = /(?:^joint_?hip|^joint_.*_hip|hip_[a-z0-9]+|all_another|another|robot|weapon|bow|arrow|sword|shield|tank|horse|dragon|mount|boardside|.*_all$)/i;
+  const limbExcludeRe = /(?:shoulder|arm_|_arm|hand|leg|foot|finger|toe|tail|wing|ear|hair|head|eye|face|mouth|cloth|ribbon|skirt|sleeve|collar|hip_wait|hip_yoko|hip_hogu|waist|spine|chest|pelvis|neck)/i;
+
+  const filteredPaths: string[][] = [];
+  const l0Counts = new Map<string, number>();
+
+  for (const smr of smrs) {
+    const bones = smr?.data?.bones || [];
+    for (const b of bones) {
+      const tr = assetsByPid.get(b.m_PathID);
+      if (!tr) continue;
+      let cur = tr;
+      const path: string[] = [];
+      while (cur) {
+        const go = cur.data?.gameObject?.m_PathID ? assetsByPid.get(cur.data.gameObject.m_PathID) : null;
+        if (go) path.push(go.name);
+        cur = cur.data?.father?.m_PathID ? assetsByPid.get(cur.data.father.m_PathID) : null;
+      }
+      const rev = path.reverse().filter(
+        (p) => !skipExact.has(p) && !p.startsWith('chr_') && !p.startsWith('body_') && p !== rootName
+      );
+      if (rev.length > 0) {
+        filteredPaths.push(rev);
+        l0Counts.set(rev[0], (l0Counts.get(rev[0]) || 0) + 1);
+      }
+    }
+  }
+
+  let branchCounts = l0Counts;
+
+  // If all bones sit under one generic wrapper node (e.g. chr_1102300's joint_character_all),
+  // check 1 level deeper for independent character/weapon sub-rigs (joint_hip_RQ, joint_hip_BI, etc.).
+  if (l0Counts.size === 1) {
+    const [onlyWrapper, totalUnderWrapper] = Array.from(l0Counts.entries())[0];
+    if (wrapperRe.test(onlyWrapper) || onlyWrapper === rootName) {
+      const l1Counts = new Map<string, number>();
+      let hasSiblingHead = false;
+      for (const fp of filteredPaths) {
+        if (fp.length >= 2) {
+          l1Counts.set(fp[1], (l1Counts.get(fp[1]) || 0) + 1);
+          if (/^joint_?head$/i.test(fp[1])) hasSiblingHead = true;
+        }
+      }
+      const entityNodes = Array.from(l1Counts.entries()).filter(
+        ([n, cnt]) => cnt >= 3 && entityRe.test(n) && !limbExcludeRe.test(n)
+      );
+      const entityCoverage = entityNodes.reduce((s, [, c]) => s + c, 0);
+      if (!hasSiblingHead && entityNodes.length >= 2 && entityCoverage >= totalUnderWrapper * 0.55) {
+        branchCounts = new Map(entityNodes);
+      }
+    }
+  }
+
+  const rawBranches = Array.from(branchCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, count]) => {
+      let tag = name.toLowerCase().replace(/^joint_?/, '').replace(/_(all|root|base|hip|scale|rot|main|pos)$/, '');
+      if (!tag) tag = name.toLowerCase();
+      return { name, count, tag, label: getFriendlyBoneBranchLabel(name) };
+    });
+
+  // Prevent substring tag collisions (e.g. "man" matching "woman", or "hip" matching "joint_zzbr_hip")
+  return rawBranches.map((b) => {
+    const hasCollision = rawBranches.some(
+      (other) =>
+        other.name !== b.name &&
+        (other.tag.includes(b.tag) || other.name.toLowerCase().includes(b.tag))
+    );
+    return hasCollision ? { ...b, tag: b.name.toLowerCase() } : b;
+  });
 }
 
 export async function parseUnityBundle(
@@ -234,59 +588,12 @@ export async function parseUnityBundle(
     });
   }
 
+  assignTwinMaterialsToEntries(entries, decodedTextures, assetsByPid);
+
   log?.('Discovery', `Discovered ${entries.length} render entries under roots: ${Array.from(rootCounts.keys()).join(', ')}`);
 
-  // Discover bone branches (sub-entities) across all SMRs
-  const branchCounts = new Map<string, number>();
-  for (const smr of smrs) {
-    const bones = smr.data?.bones || [];
-    for (const b of bones) {
-      const tr = assetsByPid.get(b.m_PathID);
-      if (!tr) continue;
-      let cur = tr;
-      const path: string[] = [];
-      while (cur) {
-        const go = cur.data?.gameObject?.m_PathID ? assetsByPid.get(cur.data.gameObject.m_PathID) : null;
-        if (go) path.push(go.name);
-        cur = cur.data?.father?.m_PathID ? assetsByPid.get(cur.data.father.m_PathID) : null;
-      }
-      const rev = path.reverse();
-      for (const p of rev) {
-        if (
-          !['model', 'joint_all_Base', 'joint_all', 'joint_all_scale', 'joint_all_rot'].includes(p) &&
-          !p.startsWith('chr_') &&
-          !p.startsWith('body_')
-        ) {
-          branchCounts.set(p, (branchCounts.get(p) || 0) + 1);
-          break;
-        }
-      }
-    }
-  }
-
-  const boneBranches: BoneBranchInfo[] = Array.from(branchCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .map(([name, count]) => {
-      let tag = name.toLowerCase().replace(/^joint_/, '').replace(/_(all|root|base|hip|scale|rot)$/, '');
-      if (!tag) tag = name.toLowerCase();
-
-      // Human-friendly label for known servant entities
-      let label = name;
-      if (tag === 'zbr' || tag === 'zzbr') label = `${name} (Zanzaburo)`;
-      else if (tag === 'okn') label = `${name} (Okuni)`;
-      else if (tag === 'mok') label = `${name} (MOK / Komachi)`;
-      else if (tag === 'mot') label = `${name} (MOT / Suitor)`;
-      else if (tag === 'cloud') label = `${name} (Cloud)`;
-      else if (tag === 'flamehalo') label = `${name} (Flame Halo)`;
-      else if (tag === 'weapon') label = `${name} (Weapon)`;
-
-      return {
-        name,
-        count,
-        tag,
-        label,
-      };
-    });
+  // Discover bone branches (sub-entities) across all SMRs (fallback when no specific root is active)
+  const boneBranches = discoverBoneBranchesFromSmrs(smrs, assetsByPid);
 
   if (boneBranches.length > 0) {
     log?.('Discovery', `Discovered ${boneBranches.length} bone branches: ${boneBranches.map(b => `${b.tag} (${b.count})`).join(', ')}`);

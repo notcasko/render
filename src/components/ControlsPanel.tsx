@@ -7,6 +7,8 @@ import {
   FocusMode,
   ViewAxes,
   BoneBranchInfo,
+  RootInfo,
+  ClipSummary,
 } from '../engine/types';
 import { Sliders, Eye, Box, Layers, Sparkles, RefreshCw, ZoomIn, Crop, Film, Users, Scissors } from 'lucide-react';
 
@@ -19,6 +21,10 @@ interface ControlsPanelProps {
   selectedClip: string;
   setSelectedClip: (clip: string) => void;
   availableRoots: string[];
+  rootInfos?: RootInfo[];
+  clipSummaries?: ClipSummary[];
+  bundleType?: 'combat_file' | 'np_with_combat' | 'np_only';
+  bundleTypeLabel?: string;
   boneBranches?: BoneBranchInfo[];
   hasBundle?: boolean;
   hasRenderedImage?: boolean;
@@ -48,6 +54,10 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   selectedClip,
   setSelectedClip,
   availableRoots,
+  rootInfos,
+  clipSummaries,
+  bundleType,
+  bundleTypeLabel,
   boneBranches,
   hasBundle,
   hasRenderedImage,
@@ -80,12 +90,15 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   const toggleIncludeBone = (tag: string) => {
     setSelection((prev) => {
       const current = prev.includeBones || [];
-      const exists = current.includes(tag);
-      const next = exists ? current.filter((t) => t !== tag) : [tag];
-      const exc = (prev.excludeBones || []).filter((t) => t !== tag);
-      return { ...prev, includeBones: next, excludeBones: exc };
-    });
+    const exists = current.includes(tag);
+    const next = exists ? current.filter((t) => t !== tag) : [tag];
+    const exc = (prev.excludeBones || []).filter((t) => t !== tag);
+    return { ...prev, includeBones: next, excludeBones: exc };
+  });
   };
+  const activeRootName = selection.roots[0] || availableRoots[0] || 'model';
+  const activeRootInfo = rootInfos?.find((ri) => ri.name === activeRootName);
+  const activeBoneBranches = activeRootInfo?.boneBranches ?? (availableRoots.length <= 1 ? (boneBranches ?? []) : []);
   const sizePresets = [
     { label: '1024px', size: 1024 },
     { label: '2048px', size: 2048 },
@@ -210,7 +223,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               onChange={(e) => {
                 const val = e.target.value;
                 setSelectedClip(val);
-                if (val.toLowerCase().endsWith('_xy') || val.toLowerCase().includes('cutin')) {
+                if (val.toLowerCase().endsWith('_xy')) {
                   setSettings((s) => ({ ...s, viewAxes: 'xy' }));
                 }
               }}
@@ -218,11 +231,21 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               className="w-full bg-[#18121b] border border-[#35233b] rounded px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-rose-500 font-mono"
             >
               {availableClips.length > 0 ? (
-                availableClips.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))
+                availableClips.map((c) => {
+                  const summary = clipSummaries?.find((cs) => cs.name === c);
+                  const currentRoot = selection.roots[0] || 'model';
+                  let prefix = '';
+                  if (summary && availableRoots.length > 0) {
+                    if (summary.motionStatus === 'no_root_curves') prefix = '○ ';
+                    else if (summary.targetRoots.includes(currentRoot) && summary.motionStatus === 'dynamic') prefix = '✓ ';
+                    else if (summary.motionStatus === 'static_pose') prefix = '⏸ ';
+                  }
+                  return (
+                    <option key={c} value={c}>
+                      {prefix}{summary?.label || c}
+                    </option>
+                  );
+                })
               ) : (
                 <option value="">No clip available</option>
               )}
@@ -233,7 +256,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           <div>
             <div className="flex justify-between text-[11px] mb-1">
               <span className="text-gray-400">Roots:</span>
-              <span className="font-mono text-rose-300">
+              <span className="font-mono text-rose-300 truncate max-w-[200px]" title={selection.roots.join(', ') || 'model'}>
                 {selection.roots.join(', ') || 'model'}
               </span>
             </div>
@@ -241,10 +264,15 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               value={selection.roots[0] || 'model'}
               onChange={(e) => {
                 const val = e.target.value;
-                setSelection((prev) => ({ ...prev, roots: [val] }));
-                if (val.toLowerCase().includes('cutin')) {
+                setSelection((prev) => ({ ...prev, roots: [val], includeBones: [], excludeBones: [] }));
+                const rInfo = rootInfos?.find((ri) => ri.name === val);
+                if (selectedClip.toLowerCase().endsWith('_xy')) {
                   setSettings((s) => ({ ...s, viewAxes: 'xy' }));
-                } else if (val === 'model' || val === 'chr') {
+                } else if (rInfo?.recommendedAxes) {
+                  setSettings((s) => ({ ...s, viewAxes: rInfo.recommendedAxes }));
+                } else if (val.toLowerCase().includes('cutin')) {
+                  setSettings((s) => ({ ...s, viewAxes: 'xy' }));
+                } else {
                   setSettings((s) => ({ ...s, viewAxes: 'zy' }));
                 }
               }}
@@ -252,19 +280,165 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               className="w-full bg-[#18121b] border border-[#35233b] rounded px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-rose-500 font-mono"
             >
               {availableRoots.length > 0 ? (
-                availableRoots.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))
+                availableRoots.map((r) => {
+                  const rInfo = rootInfos?.find((ri) => ri.name === r);
+                  return (
+                    <option key={r} value={r}>
+                      {rInfo?.label || r}
+                    </option>
+                  );
+                })
               ) : (
-                <>
-                  <option value="model">model (Default)</option>
-                  <option value="chr">chr</option>
-                  <option value="all">all</option>
-                </>
+                <option value="model">No 3D meshes in bundle</option>
               )}
             </select>
+
+            {/* Helpful Clip-to-Root & Bundle guidance pill */}
+            {hasBundle && (selectedClip || availableRoots.length === 0) && (
+              <div className="mt-1.5 text-[10px] rounded px-2 py-1.5 bg-[#140c17] border border-[#2d1b30] space-y-1">
+                {availableRoots.length > 0 && (bundleTypeLabel || activeRootInfo?.isCombatRig) && (
+                  <div className="flex items-center gap-1.5 flex-wrap text-[9px] font-mono">
+                    {bundleTypeLabel && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border ${
+                          bundleType === 'combat_file'
+                            ? 'bg-orange-950/70 border-orange-700/60 text-orange-300'
+                            : bundleType === 'np_with_combat'
+                            ? 'bg-purple-950/70 border-purple-700/60 text-purple-300'
+                            : 'bg-[#1d1522] border-[#3d2945] text-gray-300'
+                        }`}
+                      >
+                        {bundleTypeLabel}
+                      </span>
+                    )}
+                    {activeRootInfo?.isCombatRig && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-300">
+                        Combat Rig{activeRootInfo.combatReason ? ` • ${activeRootInfo.combatReason}` : ''}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {(() => {
+                  if (availableRoots.length === 0) {
+                    return (
+                      <div className="text-amber-300/90 font-mono">
+                        ℹ️ No 3D meshes in this bundle (2D textures only — use Images menu at top).
+                      </div>
+                    );
+                  }
+
+                  const currentRoot = selection.roots[0] || 'model';
+                  const summary = clipSummaries?.find((cs) => cs.name === selectedClip);
+                  const rInfo = rootInfos?.find((ri) => ri.name === currentRoot);
+
+                  if (summary?.motionStatus === 'no_root_curves') {
+                    return (
+                      <div className="text-gray-300 font-mono leading-snug">
+                        <span className="text-amber-400">Static / FX only:</span> 0 bone curves for <strong>any root</strong> in this bundle. Switching roots won&apos;t animate this clip.
+                      </div>
+                    );
+                  }
+
+                  if (summary?.motionStatus === 'static_pose') {
+                    const targetHit = summary.targetRoots.includes(currentRoot);
+                    const switchTarget = summary.primaryTargetRoot || summary.targetRoots[0];
+                    return (
+                      <div className="text-gray-300 font-mono leading-snug flex items-center justify-between gap-2">
+                        <span>
+                          <span className="text-sky-400">Static pose:</span> {targetHit ? `all ${summary.totalFrames || 1}f identical` : `sets ${switchTarget} rest pose (0 curves on ${currentRoot})`}.
+                        </span>
+                        {!targetHit && switchTarget && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const tInfo = rootInfos?.find((ri) => ri.name === switchTarget);
+                              setSelection((prev) => ({ ...prev, roots: [switchTarget], includeBones: [], excludeBones: [] }));
+                              if (tInfo?.recommendedAxes) {
+                                setSettings((s) => ({ ...s, viewAxes: tInfo.recommendedAxes }));
+                              }
+                            }}
+                            className="shrink-0 px-1.5 py-0.5 rounded bg-sky-950 hover:bg-sky-900 border border-sky-700/70 text-sky-200 text-[9px] cursor-pointer"
+                          >
+                            Use {switchTarget}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  if (clipInfo && clipInfo.hasAnimation && clipInfo.totalFrames > 0) {
+                    return (
+                      <>
+                        <div className="flex items-center justify-between text-emerald-400 font-mono">
+                          <span className="flex items-center gap-1.5 truncate">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
+                            <span className="truncate">
+                              {summary?.activityLabel || 'Animated'} • {clipInfo.totalFrames}f ({clipInfo.duration.toFixed(1)}s)
+                            </span>
+                          </span>
+                          <span className="text-[9px] bg-emerald-950/80 text-emerald-300 border border-emerald-800/60 rounded px-1.5 py-0.5 shrink-0 ml-1">
+                            {`${rInfo?.recommendedAxes?.toUpperCase() || settings.viewAxes.toUpperCase()}${rInfo?.isCutin ? ' Portrait' : ''}`}
+                          </span>
+                        </div>
+                        {rInfo && (rInfo.primaryClips?.length || rInfo.roleSummary) && (
+                          <div className="text-[9px] text-gray-400 font-mono truncate" title={rInfo.primaryClips?.join(', ')}>
+                            {rInfo.roleSummary || rInfo.name}
+                            {rInfo.primaryClips && rInfo.primaryClips.length > 0
+                              ? ` • Clips: ${rInfo.primaryClips.slice(0, 4).join(', ')}${rInfo.primaryClips.length > 4 ? ` (+${rInfo.primaryClips.length - 4})` : ''}`
+                              : ''}
+                          </div>
+                        )}
+                        {activeBoneBranches.length > 1 && (
+                          <div className="text-[9px] text-sky-300/90 font-mono">
+                            Tip: {activeBoneBranches.length} sub-entities ({activeBoneBranches.slice(0, 4).map((b) => b.tag).join(', ')}) — filter below.
+                          </div>
+                        )}
+                        {rInfo?.hasWeaponAndBody && (
+                          <div className="text-[9px] text-gray-400 font-mono">
+                            Tip: Root has Body + Weapon meshes (use Hide/Solo below to isolate).
+                          </div>
+                        )}
+                        {rInfo && !rInfo.hasOwnMaterials && !rInfo.twinRoot && rInfo.textures.length === 0 && (
+                          <div className="text-[9px] text-amber-300/90 font-mono">
+                            ⚠️ Default-Material root using fallback texture.
+                          </div>
+                        )}
+                      </>
+                    );
+                  }
+
+                  if (summary && summary.targetRoots.length > 0 && !summary.targetRoots.includes(currentRoot)) {
+                    const bestTarget = summary.primaryTargetRoot || summary.targetRoots[0];
+                    const tInfo = rootInfos?.find((ri) => ri.name === bestTarget);
+                    return (
+                      <div className="text-amber-300 font-mono flex items-center justify-between gap-2 leading-snug">
+                        <span>
+                          ⚠️ Drives <strong>{bestTarget}</strong> (0 curves on {currentRoot} → static).
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelection((prev) => ({ ...prev, roots: [bestTarget], includeBones: [], excludeBones: [] }));
+                            if (tInfo?.recommendedAxes && !selectedClip.toLowerCase().endsWith('_xy')) {
+                              setSettings((s) => ({ ...s, viewAxes: tInfo.recommendedAxes }));
+                            }
+                          }}
+                          className="shrink-0 px-1.5 py-0.5 rounded bg-amber-950 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[9px] font-semibold cursor-pointer"
+                        >
+                          Switch
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="text-gray-400 font-mono">
+                      Static / no matching curves for {currentRoot}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
           </div>
 
           {/* Dual-Point Animation Frame Range Slider (only if clip has animated frames) */}
@@ -450,8 +624,8 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           )}
         </div>
 
-        {/* SUB-ENTITIES / BONE FILTERS (only visible when a multi-branch bundle is loaded) */}
-        {hasBundle && boneBranches && boneBranches.length > 1 && (
+        {/* SUB-ENTITIES / BONE FILTERS (only visible when the active root has multiple branches) */}
+        {hasBundle && activeBoneBranches.length > 1 && (
           <>
             <hr className="border-[#2d1f32]" />
             <div className="space-y-2.5">
@@ -474,7 +648,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               </div>
 
               <div className="flex flex-col gap-1.5">
-                {boneBranches.map((branch) => {
+                {activeBoneBranches.map((branch) => {
                   const isExcluded = selection.excludeBones?.includes(branch.tag);
                   const isIncluded = selection.includeBones?.includes(branch.tag);
 

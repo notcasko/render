@@ -59,6 +59,50 @@ export interface BoneBranchInfo {
   label?: string;
 }
 
+export type ClipMotionStatus = 'no_root_curves' | 'static_pose' | 'subtle' | 'dynamic';
+
+export interface RootInfo {
+  name: string;
+  count: number;
+  label: string;
+  isCutin: boolean;
+  recommendedAxes: ViewAxes;
+  textures: string[];
+  hasOwnMaterials: boolean;
+  twinRoot?: string;
+  meshNames: string[];
+  hasWeaponAndBody: boolean;
+  matchingClipCount?: number;
+  dynamicClipCount?: number;
+  clipRangeHint?: string;
+  primaryClips?: string[];
+  isMultiRig?: boolean;
+  hasFacialBones?: boolean;
+  hasHighResTex?: boolean;
+  roleSummary?: string;
+  boneBranches?: BoneBranchInfo[];
+  isCombatRig?: boolean;
+  combatReason?: string;
+}
+
+export interface ClipSummary {
+  name: string;
+  label: string;
+  duration: number;
+  totalFrames: number;
+  sampleRate: number;
+  targetRoots: string[];
+  primaryTargetRoot?: string;
+  isCutin: boolean;
+  motionStatus: ClipMotionStatus;
+  movingBones: number;
+  posTravel: number;
+  rotSumDeg: number;
+  bodyMoving: number;
+  weaponMoving: number;
+  activityLabel: string;
+}
+
 export interface RenderEntry {
   index: number;
   meshName: string;
@@ -72,6 +116,9 @@ export interface RenderEntry {
   rootGoPid: bigint;
   smrAsset: any;
   meshAsset: any;
+  ownTextures?: string[];
+  inheritedSubmeshTexNames?: string[];
+  twinRoot?: string;
 }
 
 export interface MeshData {

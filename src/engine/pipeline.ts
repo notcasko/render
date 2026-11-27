@@ -1,4 +1,5 @@
 import {
+  AnimPose,
   ClipInfo,
   LogCallback,
   PreviewCallback,
@@ -10,7 +11,8 @@ import {
   Vec3,
   ViewBox,
 } from './types';
-import { parseUnityBundle, PreparedBundleData, DecodedTexture, decodedTextureToDataUrl } from './unityBundle';
+import { parseUnityBundle, PreparedBundleData, DecodedTexture, decodedTextureToDataUrl, crc32, fullPathOfTransform } from './unityBundle';
+import { enrichPreparedBundleMetadata } from './bundleAnalysis';
 import { buildAnimPose, getClipInfo } from './animation';
 import { buildFrameBatches, recenterGeometry, applyAnchor } from './skinning';
 import { project, refineViewBoxFromPixelBbox, alphaBbox, largestComponentBbox, viewBoxForVerts } from './projection';
@@ -155,7 +157,8 @@ export class RenderPipeline {
   ): Promise<PreparedBundleData> {
     this.cachedIslands = [];
     this.cachedIslandsKey = '';
-    this.preparedBundle = await parseUnityBundle(buffer, log);
+    const parsed = await parseUnityBundle(buffer, log);
+    this.preparedBundle = enrichPreparedBundleMetadata(parsed);
     return this.preparedBundle;
   }
 
@@ -216,17 +219,68 @@ export class RenderPipeline {
     return filtered;
   }
 
-  public findClip(clipName: string): any | null {
+  public findClip(clipName: string, chosenEntries?: RenderEntry[]): any | null {
     if (!this.preparedBundle) return null;
     const want = clipName.toLowerCase();
-    const exact = this.preparedBundle.clips.find(c => c.name.toLowerCase() === want);
-    if (exact) return exact;
-    return this.preparedBundle.clips.find(c => c.name.toLowerCase().includes(want)) || null;
+    let candidates = this.preparedBundle.clips.filter(c => c.name.toLowerCase() === want);
+    if (candidates.length === 0) {
+      candidates = this.preparedBundle.clips.filter(c => c.name.toLowerCase().includes(want));
+    }
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1 || !chosenEntries || chosenEntries.length === 0) {
+      return candidates[0];
+    }
+
+    const assetsByPid = this.preparedBundle.assetsByPid;
+    const activeBoneCRCs = new Set<number>();
+    for (const entry of chosenEntries) {
+      const bones = entry.smrAsset?.data?.bones || [];
+      for (const b of bones) {
+        const bTr = assetsByPid.get(b.m_PathID);
+        if (bTr) {
+          const bFull = fullPathOfTransform(bTr, assetsByPid);
+          const bRel = bFull.includes('/') ? bFull.slice(bFull.indexOf('/') + 1) : bFull;
+          activeBoneCRCs.add(crc32(bRel));
+          activeBoneCRCs.add(crc32(bFull));
+        }
+      }
+      const rbPid = entry.smrAsset?.data?.rootBone?.m_PathID;
+      if (rbPid) {
+        const rbTr = assetsByPid.get(rbPid);
+        if (rbTr) {
+          const rbFull = fullPathOfTransform(rbTr, assetsByPid);
+          const rbRel = rbFull.includes('/') ? rbFull.slice(rbFull.indexOf('/') + 1) : rbFull;
+          activeBoneCRCs.add(crc32(rbRel));
+          activeBoneCRCs.add(crc32(rbFull));
+        }
+      }
+    }
+
+    let bestClip = candidates[0];
+    let bestScore = -1;
+
+    for (const clip of candidates) {
+      const bindings = clip.data?.clipBindingConstant?.genericBindings || [];
+      let score = 0;
+      for (const b of bindings) {
+        if (activeBoneCRCs.has(Number(b.path))) {
+          score++;
+        }
+      }
+      const isExact = clip.name.toLowerCase() === want;
+      const finalScore = score * 10 + (isExact ? 1 : 0);
+      if (finalScore > bestScore) {
+        bestScore = finalScore;
+        bestClip = clip;
+      }
+    }
+
+    return bestClip;
   }
 
   public getClipInfo(clipName: string, chosenEntries?: RenderEntry[]): ClipInfo | null {
     if (!this.preparedBundle) return null;
-    const clip = this.findClip(clipName);
+    const clip = this.findClip(clipName, chosenEntries);
     if (!clip) return null;
     return getClipInfo(clip, chosenEntries, this.preparedBundle.assetsByPid);
   }
@@ -276,19 +330,19 @@ export class RenderPipeline {
       throw new Error('No bundle loaded. Please load or download a bundle first.');
     }
 
-    // 1. Select clip
-    const clip = this.findClip(clipName);
+    // 1. Select render entries
+    const chosenEntries = this.chooseEntries(this.preparedBundle.entries, selection, log);
+    if (chosenEntries.length === 0) {
+      throw new Error(`No render entries matched the selection. Roots available: ${Array.from(this.preparedBundle.rootCounts.keys()).join(', ')}`);
+    }
+
+    // 2. Select clip best matching chosen entries
+    const clip = this.findClip(clipName, chosenEntries);
     if (!clip) {
       const available = this.preparedBundle.clips.map(c => c.name).join(', ');
       throw new Error(`Clip "${clipName}" not found in bundle. Available clips: ${available}`);
     }
     await emitLog('Animation', `Selected animation clip: "${clip.name}"`);
-
-    // 2. Select render entries
-    const chosenEntries = this.chooseEntries(this.preparedBundle.entries, selection, log);
-    if (chosenEntries.length === 0) {
-      throw new Error(`No render entries matched the selection. Roots available: ${Array.from(this.preparedBundle.rootCounts.keys()).join(', ')}`);
-    }
 
     const clipInfo = getClipInfo(clip, chosenEntries, this.preparedBundle.assetsByPid);
     const hasAnimation = clipInfo.hasAnimation && clipInfo.totalFrames > 0;
@@ -300,6 +354,7 @@ export class RenderPipeline {
     const animFormat = settings.animFormat || 'apng';
 
     // 3. Select default texture
+    const skipTwinTextureInheritance = Boolean(selection.textureName);
     let targetTex = this.preparedBundle.defaultTexture;
     if (selection.textureName) {
       const want = selection.textureName.toLowerCase();
@@ -314,6 +369,22 @@ export class RenderPipeline {
       await emitLog('Discovery', `Undress filter active: excluding ${selection.excludedIslands.length} texture part(s)`);
     }
 
+    const buildPoseBatches = (pose: AnimPose, emitLogs: boolean = true) =>
+      buildFrameBatches(
+        chosenEntries,
+        pose,
+        targetTex!,
+        this.preparedBundle!.decodedTextures,
+        this.preparedBundle!.assetsByPid,
+        0.0,
+        settings.mirror,
+        selection.includeBones,
+        selection.excludeBones,
+        excludedTrianglesByEntry,
+        emitLogs ? log : undefined,
+        skipTwinTextureInheritance
+      );
+
     // Hardcoded padding fraction at 0.05 (Requirement #1)
     const padFrac = 0.05;
 
@@ -327,19 +398,7 @@ export class RenderPipeline {
 
       // Sample start frame to lock anchor across all animation frames
       const poseStart = buildAnimPose(clip, this.preparedBundle.pathMap, startFrame, null);
-      const { allV: v0, allUvs: u0, batches: b0, partMeta: m0 } = buildFrameBatches(
-        chosenEntries,
-        poseStart,
-        targetTex,
-        this.preparedBundle.decodedTextures,
-        this.preparedBundle.assetsByPid,
-        0.0,
-        settings.mirror,
-        selection.includeBones,
-        selection.excludeBones,
-        excludedTrianglesByEntry,
-        log
-      );
+      const { allV: v0, allUvs: u0, batches: b0, partMeta: m0 } = buildPoseBatches(poseStart, true);
       const lockedAnchor: Vec3 = (settings.gifCenter && settings.gifCenter !== 'none')
         ? recenterGeometry(v0, m0, settings.gifCenter).anchor
         : [0, 0, 0];
@@ -356,19 +415,7 @@ export class RenderPipeline {
           allV = v0;
         } else {
           const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const batches = buildFrameBatches(
-            chosenEntries,
-            pose,
-            targetTex,
-            this.preparedBundle.decodedTextures,
-            this.preparedBundle.assetsByPid,
-            0.0,
-            settings.mirror,
-            selection.includeBones,
-            selection.excludeBones,
-            excludedTrianglesByEntry,
-            log
-          );
+          const batches = buildPoseBatches(pose, true);
           allV = batches.allV;
         }
         const cameraV = applyAnchor(allV, lockedAnchor);
@@ -409,19 +456,7 @@ export class RenderPipeline {
           frameBatches = b0;
         } else {
           const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const res = buildFrameBatches(
-            chosenEntries,
-            pose,
-            targetTex,
-            this.preparedBundle.decodedTextures,
-            this.preparedBundle.assetsByPid,
-            0.0,
-            settings.mirror,
-            selection.includeBones,
-            selection.excludeBones,
-            excludedTrianglesByEntry,
-            log
-          );
+          const res = buildPoseBatches(pose, true);
           frameV = res.allV;
           frameUvs = res.allUvs;
           frameBatches = res.batches;
@@ -519,19 +554,7 @@ export class RenderPipeline {
           batches = b0;
         } else {
           const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const res = buildFrameBatches(
-            chosenEntries,
-            pose,
-            targetTex,
-            this.preparedBundle.decodedTextures,
-            this.preparedBundle.assetsByPid,
-            0.0,
-            settings.mirror,
-            selection.includeBones,
-            selection.excludeBones,
-            excludedTrianglesByEntry,
-            log
-          );
+          const res = buildPoseBatches(pose, true);
           allV = res.allV;
           allUvs = res.allUvs;
           batches = res.batches;
@@ -642,19 +665,7 @@ export class RenderPipeline {
 
     // 5. Build geometry batches & skinning (yaw fixed at 0.0)
     await emitProgress(20, 'Skinning 3D vertices');
-    const { allV, allUvs, batches, partMeta } = buildFrameBatches(
-      chosenEntries,
-      animPose,
-      targetTex,
-      this.preparedBundle.decodedTextures,
-      this.preparedBundle.assetsByPid,
-      0.0, // Fixed at 0 (Requirement #7: No yaw rotation)
-      settings.mirror,
-      selection.includeBones,
-      selection.excludeBones,
-      excludedTrianglesByEntry,
-      log
-    );
+    const { allV, allUvs, batches, partMeta } = buildPoseBatches(animPose, true);
     await yieldToMain();
 
     if (allV.length === 0) {

@@ -6,7 +6,7 @@ import { LogConsole } from './components/LogConsole';
 import { ServantSidebar } from './components/ServantSidebar';
 import { UndressModal } from './components/UndressModal';
 import { RenderPipeline } from './engine/pipeline';
-import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions, BoneBranchInfo } from './engine/types';
+import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions, BoneBranchInfo, RootInfo, ClipSummary } from './engine/types';
 import { TextureIsland } from './engine/textureIslands';
 import { DecodedTexture, decodedTextureToDataUrl } from './engine/unityBundle';
 
@@ -15,6 +15,10 @@ export const App: React.FC = () => {
   const [selectedClip, setSelectedClip] = useState<string>('');
   const [availableClips, setAvailableClips] = useState<string[]>([]);
   const [availableRoots, setAvailableRoots] = useState<string[]>(['model']);
+  const [rootInfos, setRootInfos] = useState<RootInfo[]>([]);
+  const [clipSummaries, setClipSummaries] = useState<ClipSummary[]>([]);
+  const [bundleType, setBundleType] = useState<'combat_file' | 'np_with_combat' | 'np_only' | undefined>(undefined);
+  const [bundleTypeLabel, setBundleTypeLabel] = useState<string>('');
   const [bundleImages, setBundleImages] = useState<DecodedTexture[]>([]);
   const [selectedImageName, setSelectedImageName] = useState<string | null>(null);
   const [boneBranches, setBoneBranches] = useState<BoneBranchInfo[]>([]);
@@ -100,31 +104,74 @@ export const App: React.FC = () => {
   const processLoadedBundle = useCallback(
     (bundle: any) => {
       setHasBundle(true);
-      const clips: string[] = bundle.clips.map((c: any) => c.name);
+      const rInfos: RootInfo[] = bundle.rootInfos || [];
+      const cSummaries: ClipSummary[] = bundle.clipSummaries || [];
+      const clips: string[] =
+        cSummaries.length > 0
+          ? cSummaries.map((c) => c.name)
+          : Array.from(new Set(bundle.clips.map((c: any) => c.name as string)));
 
-      // Sort clips alphabetically, with treasureArms clips always at the top (Requirement #4)
-      clips.sort((a, b) => {
-        const aIsTreasure = a.toLowerCase().includes('treasurearms');
-        const bIsTreasure = b.toLowerCase().includes('treasurearms');
-        if (aIsTreasure && !bIsTreasure) return -1;
-        if (!aIsTreasure && bIsTreasure) return 1;
-        return a.localeCompare(b);
-      });
+      if (cSummaries.length === 0) {
+        clips.sort((a, b) => {
+          const aIsTreasure = a.toLowerCase().includes('treasurearms');
+          const bIsTreasure = b.toLowerCase().includes('treasurearms');
+          if (aIsTreasure && !bIsTreasure) return -1;
+          if (!aIsTreasure && bIsTreasure) return 1;
+          return a.localeCompare(b, undefined, { numeric: true });
+        });
+      }
 
       setAvailableClips(clips);
 
-      if (clips.length > 0) {
-        setSelectedClip(clips[0]);
-      }
-
       const roots = Array.from(bundle.rootCounts.keys()) as string[];
       setAvailableRoots(roots);
-      if (roots.includes('model')) {
-        setSelection((s) => ({ ...s, roots: ['model'], includeBones: [], excludeBones: [], excludedIslands: [] }));
-      } else if (roots.length > 0) {
-        setSelection((s) => ({ ...s, roots: [roots[0]], includeBones: [], excludeBones: [], excludedIslands: [] }));
+      setRootInfos(rInfos);
+      setClipSummaries(cSummaries);
+      setBundleType(bundle.bundleType);
+      setBundleTypeLabel(bundle.bundleTypeLabel || '');
+
+      // Pick the best initial root: prefer `model` unless it is weapon-only while a character/cutin body exists
+      const modelInfo = rInfos.find((ri) => ri.name === 'model');
+      let initialRoot = roots.includes('model') ? 'model' : roots[0] || 'model';
+      if (modelInfo && modelInfo.meshNames.every((m) => m.toLowerCase().includes('weapon'))) {
+        const better =
+          rInfos.find((ri) => ri.isCutin) ||
+          rInfos.find((ri) => !ri.meshNames.every((m) => m.toLowerCase().includes('weapon')));
+        if (better) initialRoot = better.name;
+      }
+
+      const initialRootInfo = rInfos.find((ri) => ri.name === initialRoot);
+      const initialAxes = initialRootInfo?.recommendedAxes || 'zy';
+
+      if (roots.length > 0) {
+        setSelection((s) => ({ ...s, roots: [initialRoot], includeBones: [], excludeBones: [], excludedIslands: [] }));
       } else {
         setSelection((s) => ({ ...s, includeBones: [], excludeBones: [], excludedIslands: [] }));
+      }
+      setSettings((s) => ({ ...s, viewAxes: initialAxes }));
+
+      // Pick the best initial clip: prefer dynamic treasureArms clip matching initialRoot
+      let initialClip = clips[0] || '';
+      if (cSummaries.length > 0) {
+        const matchingDynamicTa = cSummaries.find(
+          (c) =>
+            c.name.toLowerCase().includes('treasurearms') &&
+            c.motionStatus === 'dynamic' &&
+            c.targetRoots.includes(initialRoot)
+        );
+        const matchingAny = cSummaries.find(
+          (c) => c.motionStatus === 'dynamic' && c.targetRoots.includes(initialRoot)
+        );
+        const anyDynamicTa = cSummaries.find(
+          (c) => c.name.toLowerCase().includes('treasurearms') && c.motionStatus === 'dynamic'
+        );
+        initialClip = (matchingDynamicTa || matchingAny || anyDynamicTa || cSummaries[0]).name;
+      }
+      if (initialClip) {
+        setSelectedClip(initialClip);
+        if (initialClip.toLowerCase().endsWith('_xy')) {
+          setSettings((s) => ({ ...s, viewAxes: 'xy' }));
+        }
       }
 
       const textures: DecodedTexture[] = bundle.decodedTexturesList || (bundle.decodedTextures ? Array.from(bundle.decodedTextures.values()) : []);
@@ -492,6 +539,10 @@ export const App: React.FC = () => {
           selectedClip={selectedClip}
           setSelectedClip={setSelectedClip}
           availableRoots={availableRoots}
+          rootInfos={rootInfos}
+          clipSummaries={clipSummaries}
+          bundleType={bundleType}
+          bundleTypeLabel={bundleTypeLabel}
           clipInfo={currentClipInfo}
           boneBranches={boneBranches}
           hasBundle={hasBundle}

@@ -1,4 +1,4 @@
-import { DecodedTexture } from './unityBundle';
+import { DecodedTexture, resolveEntrySubmeshTexture } from './unityBundle';
 import { RenderEntry, Tri, MeshData } from './types';
 import { parseMeshData } from './skinning';
 
@@ -159,26 +159,8 @@ export function extractTextureIslands(
     const rawMeshData: MeshData = parseMeshData(meshAsset);
     if (!rawMeshData.tris || rawMeshData.tris.length === 0) continue;
 
-    // Resolve texture
-    let batchTex = fallbackTex;
-    const matRef = smr.data.materials?.[0];
-    if (matRef?.m_PathID) {
-      const mat = byId.get(matRef.m_PathID);
-      if (mat?.data?.savedProperties?.texEnvs) {
-        for (const [propName, propVal] of mat.data.savedProperties.texEnvs) {
-          if (propName === '_MainTex' && propVal.texture?.m_PathID) {
-            const texAsset = byId.get(propVal.texture.m_PathID);
-            if (texAsset) {
-              const found = decodedTextures.get(texAsset.name.toLowerCase());
-              if (found) {
-                batchTex = found;
-                break;
-              }
-            }
-          }
-        }
-      }
-    }
+    // Resolve texture (supports own material, inherited twin texture, or fallback)
+    const batchTex = resolveEntrySubmeshTexture(entry, 0, fallbackTex, decodedTextures, byId).texture;
 
     // Resolve bone names
     const bones: any[] = smr.data?.bones || [];

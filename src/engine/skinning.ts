@@ -1,6 +1,6 @@
 import { AnimPose, GifCenter, LogCallback, MeshData, PartMeta, Quat, RenderBatch, RenderEntry, Tri, Vec3 } from './types';
 import { mat4Mul, trs } from './math';
-import { fullPathOfTransform, DecodedTexture } from './unityBundle';
+import { fullPathOfTransform, DecodedTexture, resolveEntrySubmeshTexture } from './unityBundle';
 
 export function localTrs(tr: any, pose: AnimPose | null, byId: Map<bigint, any>): { pos: Vec3; rot: Quat; scale: Vec3 } {
   const lp = tr.data.localPosition || { x: 0, y: 0, z: 0 };
@@ -63,9 +63,23 @@ export function parseMeshData(meshAsset: any): MeshData {
   for (let i = 0; i < numVerts; i++) {
     if (i < skins.length) {
       const s = skins[i];
-      for (let k = 0; k < 4; k++) {
-        weights[i * 4 + k] = s.weight[k] ?? 0;
-        indices[i * 4 + k] = s.boneIndex[k] ?? 0;
+      const w0 = s.weight[0] ?? 0;
+      const w1 = s.weight[1] ?? 0;
+      const w2 = s.weight[2] ?? 0;
+      const w3 = s.weight[3] ?? 0;
+      if (w0 + w1 + w2 + w3 === 0) {
+        // Rigid 1-bone binding where BlendWeights stream was omitted (implicit weight 1.0 on boneIndex[0])
+        weights[i * 4] = 1.0;
+        indices[i * 4] = s.boneIndex[0] ?? 0;
+      } else {
+        weights[i * 4 + 0] = w0;
+        weights[i * 4 + 1] = w1;
+        weights[i * 4 + 2] = w2;
+        weights[i * 4 + 3] = w3;
+        indices[i * 4 + 0] = s.boneIndex[0] ?? 0;
+        indices[i * 4 + 1] = s.boneIndex[1] ?? 0;
+        indices[i * 4 + 2] = s.boneIndex[2] ?? 0;
+        indices[i * 4 + 3] = s.boneIndex[3] ?? 0;
       }
     } else {
       weights[i * 4] = 1.0;
@@ -306,7 +320,13 @@ export function filterMeshDataByBones(
     if (bIdx < 0 || bIdx >= boneNames.length) return false;
     const bName = boneNames[bIdx];
     const bPath = bonePaths[bIdx];
-    return needles.some((n) => bName.includes(n) || bPath.includes(n));
+    return needles.some((n) => {
+      if (bName.includes(n) || bPath.includes(n)) return true;
+      if ((n === 'robot' || n === 'joint_robot_root') && (bName.includes('boardside') || bPath.includes('boardside'))) {
+        return true;
+      }
+      return false;
+    });
   }
 
   const subLists = meshData.submeshTris && meshData.submeshTris.length > 0
@@ -327,40 +347,34 @@ export function filterMeshDataByBones(
         continue;
       }
 
-      if (excNeedles.length > 0) {
-        let drop = false;
-        for (const v of tri) {
-          for (let k = 0; k < 4; k++) {
-            const w = meshData.weights[v * 4 + k];
-            if (w > 0.001) {
-              const bIdx = meshData.indices[v * 4 + k];
-              if (boneMatches(bIdx, excNeedles)) {
-                drop = true;
-                break;
-              }
-            }
-          }
-          if (drop) break;
-        }
-        if (drop) continue;
-      }
+      if (excNeedles.length > 0 || incNeedles.length > 0) {
+        let triTotalW = 0;
+        let triExcW = 0;
+        let triIncW = 0;
 
-      if (incNeedles.length > 0) {
-        let keep = false;
         for (const v of tri) {
           for (let k = 0; k < 4; k++) {
             const w = meshData.weights[v * 4 + k];
-            if (w > 0.001) {
-              const bIdx = meshData.indices[v * 4 + k];
-              if (boneMatches(bIdx, incNeedles)) {
-                keep = true;
-                break;
-              }
+            if (w <= 0.0001) continue;
+            const bIdx = meshData.indices[v * 4 + k];
+            triTotalW += w;
+            if (excNeedles.length > 0 && boneMatches(bIdx, excNeedles)) {
+              triExcW += w;
+            }
+            if (incNeedles.length > 0 && boneMatches(bIdx, incNeedles)) {
+              triIncW += w;
             }
           }
-          if (keep) break;
         }
-        if (!keep) continue;
+
+        // Evaluate symmetric majority bone-weight ownership so tiny skin-paint bleeds (e.g. 0.002)
+        // don't cause Solo and Hide-all-others to diverge on the same triangle.
+        if (excNeedles.length > 0 && triTotalW > 0 && triExcW >= triTotalW * 0.5) {
+          continue;
+        }
+        if (incNeedles.length > 0 && (triTotalW <= 0 || triIncW <= triTotalW * 0.5)) {
+          continue;
+        }
       }
 
       survivingSub.push(tri);
@@ -444,7 +458,8 @@ export function buildFrameBatches(
   includeBones: string[] = [],
   excludeBones: string[] = [],
   excludedTrianglesByEntry?: Map<number, Set<number>> | null,
-  log?: LogCallback
+  log?: LogCallback,
+  skipTwinTextureInheritance: boolean = false
 ): { allV: Float64Array; allUvs: Float32Array; batches: RenderBatch[]; partMeta: PartMeta[] } {
   const worldCache = new Map<bigint, Float64Array>();
   const allSkinnedList: Float64Array[] = [];
@@ -482,37 +497,22 @@ export function buildFrameBatches(
       if (subTris.length === 0) continue;
       const reindexedTris: Tri[] = subTris.map(([a, b, c]) => [a + offset, b + offset, c + offset]);
 
-      // Check material texture for this submesh
-      let batchTex = fallbackTex;
-      let label = 'fallback';
-      const matRef = smr.data.materials?.[subIdx] || smr.data.materials?.[0];
-      if (matRef?.m_PathID) {
-        const mat = byId.get(matRef.m_PathID);
-        if (mat?.data?.savedProperties?.texEnvs) {
-          for (const [propName, propVal] of mat.data.savedProperties.texEnvs) {
-            if (propName === '_MainTex' || !batchTex || batchTex === fallbackTex) {
-              if (propVal.texture?.m_PathID) {
-                const texAsset = byId.get(propVal.texture.m_PathID);
-                if (texAsset) {
-                  const found = decodedTextures.get(texAsset.name.toLowerCase());
-                  if (found) {
-                    batchTex = found;
-                    label = `${mat.name} (${propName})`;
-                    if (propName === '_MainTex') break;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+      // Check material texture (own material, inherited twin texture, or fallback)
+      const resolved = resolveEntrySubmeshTexture(
+        entry,
+        subIdx,
+        fallbackTex,
+        decodedTextures,
+        byId,
+        skipTwinTextureInheritance
+      );
 
       batches.push({
         tris: reindexedTris,
-        texRgba: batchTex.rgba,
-        texWidth: batchTex.width,
-        texHeight: batchTex.height,
-        label,
+        texRgba: resolved.texture.rgba,
+        texWidth: resolved.texture.width,
+        texHeight: resolved.texture.height,
+        label: resolved.label,
       });
     }
 
