@@ -1,4 +1,5 @@
 import {
+  AnimFormat,
   ClipInfo,
   LogCallback,
   PreviewCallback,
@@ -28,9 +29,10 @@ import {
   ApngStreamEncoder,
   downsampleRgbaForPreview,
   encodeApngFrames,
-  encodeGifFrames,
-  GifStreamEncoder,
+  encodeWebpFrames,
+  formatFileSize,
   supportsNativeDeflate,
+  WebpStreamEncoder,
 } from './animEncoder';
 import { extractTextureIslands, getExcludedTrianglesForEntry, TextureIsland } from './textureIslands';
 import { renderChoreographedSequence, SequenceResult } from './sequence';
@@ -303,15 +305,16 @@ export class RenderPipeline {
     width: number;
     height: number;
     renderTimeMs: number;
-    isGif: boolean;
     isAnimated: boolean;
-    animFormat?: 'apng' | 'gif';
+    animFormat?: AnimFormat;
+    webpLossless?: boolean;
     dataUrl?: string;
     displayDataUrl?: string;
     staticPreviewRgba?: Uint8Array;
     staticPreviewWidth?: number;
     staticPreviewHeight?: number;
     frameCount?: number;
+    fileSizeBytes?: number;
   }> {
     const startTime = performance.now();
     const log = callbacks?.onLog;
@@ -358,7 +361,9 @@ export class RenderPipeline {
       settings.gifStartFrame !== undefined &&
       settings.gifEndFrame !== undefined &&
       settings.gifEndFrame > settings.gifStartFrame;
-    const animFormat = settings.animFormat || 'apng';
+    const animFormat: AnimFormat = settings.animFormat || 'webp';
+    const webpLossless = settings.webpLossless ?? true;
+    const webpQuality = settings.webpQuality ?? 95;
 
     // 3. Select default texture
     const skipTwinTextureInheritance = Boolean(selection.textureName);
@@ -397,12 +402,14 @@ export class RenderPipeline {
     // Hardcoded padding fraction at 0.05 (Requirement #1)
     const padFrac = 0.05;
 
-    // ----------------- MULTI-FRAME ANIMATION MODE (APNG / GIF) -----------------
+    // ----------------- MULTI-FRAME ANIMATION MODE (WEBP / APNG) -----------------
     if (isAnimatedMode) {
       const startFrame = settings.gifStartFrame!;
       const endFrame = settings.gifEndFrame!;
       const totalFrames = endFrame - startFrame + 1;
-      const formatLabel = animFormat === 'gif' ? 'GIF (8-bit palette)' : 'APNG (32-bit Lossless Truecolor)';
+      const formatLabel = animFormat === 'webp'
+        ? (webpLossless ? 'WebP (32-bit Lossless)' : `WebP (HQ q${webpQuality}, lossless alpha)`)
+        : 'APNG (32-bit Lossless Truecolor)';
       await emitLog(
         'Animation',
         `Starting animation render (${formatLabel}, backend=${backendLabel}): ${totalFrames} frames (frame ${startFrame} to ${endFrame}) at ${settings.width}x${settings.height}...`
@@ -540,7 +547,7 @@ export class RenderPipeline {
         } catch {}
       }
 
-      // B. Render all frames (streaming APNG or GIF compression concurrently via Web Workers)
+      // B. Render all frames (streaming WebP or APNG compression concurrently via Web Workers)
       const tRastStart = performance.now();
       const MAX_WORK_SIZE = 4096;
       const targetW = settings.width;
@@ -555,10 +562,18 @@ export class RenderPipeline {
 
       const fps = clipInfo.sampleRate || 30.0;
       const delayMs = Math.max(10, Math.round(1000 / fps));
-      const useStreamApng = animFormat === 'apng' && !trimTransparentOption && supportsNativeDeflate();
-      const useStreamGif = animFormat === 'gif' && !trimTransparentOption;
-      const apngStream = useStreamApng ? new ApngStreamEncoder(targetW, targetH, delayMs) : null;
-      const gifStream = useStreamGif ? new GifStreamEncoder(targetW, targetH, delayMs) : null;
+      const createAnimEncoder = (w: number, h: number): ApngStreamEncoder | WebpStreamEncoder | null => {
+        if (animFormat === 'webp') {
+          return new WebpStreamEncoder(w, h, delayMs, { lossless: webpLossless, quality: webpQuality });
+        }
+        return supportsNativeDeflate() ? new ApngStreamEncoder(w, h, delayMs) : null;
+      };
+      const createPreviewEncoder = (w: number, h: number): ApngStreamEncoder | WebpStreamEncoder =>
+        supportsNativeDeflate()
+          ? new ApngStreamEncoder(w, h, delayMs)
+          : new WebpStreamEncoder(w, h, delayMs, { lossless: true });
+
+      const animStream = !trimTransparentOption ? createAnimEncoder(targetW, targetH) : null;
 
       // When exporting heavy animations (>1024px), also produce a lightweight <=768px animated preview
       // so Chromium doesn't stutter or flicker uploading 67MB GPU textures 30x/sec, while Save exports full-res.
@@ -567,13 +582,11 @@ export class RenderPipeline {
       const dispScale = needLightweightDisplay ? Math.min(MAX_DISPLAY_DIM / targetW, MAX_DISPLAY_DIM / targetH) : 1;
       const dispW = Math.max(1, Math.round(targetW * dispScale));
       const dispH = Math.max(1, Math.round(targetH * dispScale));
-      const previewStream = needLightweightDisplay
-        ? (supportsNativeDeflate() ? new ApngStreamEncoder(dispW, dispH, delayMs) : new GifStreamEncoder(dispW, dispH, delayMs))
-        : null;
-      const previewReusable = previewStream instanceof ApngStreamEncoder ? new Uint8Array(dispW * dispH * 4) : undefined;
+      const previewStream = needLightweightDisplay ? createPreviewEncoder(dispW, dispH) : null;
+      const previewReusable = previewStream ? new Uint8Array(dispW * dispH * 4) : undefined;
 
-      // Reuse a single target RGBA buffer when APNG or tight-crop trim consumes synchronously to eliminate GBs of GC churn
-      const reusableRgba = (apngStream || trimTransparentOption) ? new Uint8Array(targetW * targetH * 4) : undefined;
+      // Reuse a single target RGBA buffer when streaming or tight-crop trim consumes synchronously to eliminate GC churn
+      const reusableRgba = (animStream || trimTransparentOption) ? new Uint8Array(targetW * targetH * 4) : undefined;
       const frameRoi: PixelRoi = { x: 0, y: 0, w: targetW, h: targetH };
       let firstFrameRgba: Uint8Array | null = null;
       let firstDisplayRgba: Uint8Array | null = null;
@@ -584,7 +597,7 @@ export class RenderPipeline {
       let trimMinY = targetH;
       let trimMaxX = -1;
       let trimMaxY = -1;
-      const allFramesRgba: Uint8Array[] = (apngStream || gifStream || trimTransparentOption) ? [] : new Array(totalFrames);
+      const allFramesRgba: Uint8Array[] = (animStream || trimTransparentOption) ? [] : new Array(totalFrames);
 
       let lastUiUpdate = performance.now();
       let gpuMs = 0;
@@ -654,11 +667,7 @@ export class RenderPipeline {
 
         if (previewStream) {
           const pFrame = downsampleRgbaForPreview(frameRgba, targetW, targetH, dispW, dispH, previewReusable);
-          if (previewStream instanceof ApngStreamEncoder) {
-            await previewStream.pushFrame(pFrame);
-          } else {
-            await previewStream.pushFrame(pFrame, previewReusable === undefined);
-          }
+          await previewStream.pushFrame(pFrame);
         }
 
         if (trimTransparentOption) {
@@ -670,10 +679,8 @@ export class RenderPipeline {
             if (tight.x + tight.w - 1 > trimMaxX) trimMaxX = tight.x + tight.w - 1;
             if (tight.y + tight.h - 1 > trimMaxY) trimMaxY = tight.y + tight.h - 1;
           }
-        } else if (apngStream) {
-          await apngStream.pushFrame(frameRgba, frameRoi);
-        } else if (gifStream) {
-          await gifStream.pushFrame(frameRgba, true);
+        } else if (animStream) {
+          await animStream.pushFrame(frameRgba, frameRoi);
         } else {
           allFramesRgba[i] = frameRgba;
         }
@@ -698,6 +705,7 @@ export class RenderPipeline {
         }
       };
 
+      const fmtTag = animFormat.toUpperCase();
       if (trimTransparentOption) {
         const hasAnyOpaque = trimMaxX >= trimMinX && trimMaxY >= trimMinY;
         const originX = hasAnyOpaque ? trimMinX : 0;
@@ -716,18 +724,14 @@ export class RenderPipeline {
         const trimDispScale = needTrimDisplay ? Math.min(768 / outWidth, 768 / outHeight) : 1;
         const trimDispW = Math.max(1, Math.round(outWidth * trimDispScale));
         const trimDispH = Math.max(1, Math.round(outHeight * trimDispScale));
-        const trimPreviewStream = needTrimDisplay
-          ? (supportsNativeDeflate() ? new ApngStreamEncoder(trimDispW, trimDispH, delayMs) : new GifStreamEncoder(trimDispW, trimDispH, delayMs))
-          : null;
-        const trimPreviewReusable = trimPreviewStream instanceof ApngStreamEncoder ? new Uint8Array(trimDispW * trimDispH * 4) : undefined;
+        const trimPreviewStream = needTrimDisplay ? createPreviewEncoder(trimDispW, trimDispH) : null;
+        const trimPreviewReusable = trimPreviewStream ? new Uint8Array(trimDispW * trimDispH * 4) : undefined;
 
-        const useTrimApngStream = animFormat === 'apng' && supportsNativeDeflate();
-        const trimApngStream = useTrimApngStream ? new ApngStreamEncoder(outWidth, outHeight, delayMs) : null;
-        const trimGifStream = animFormat === 'gif' ? new GifStreamEncoder(outWidth, outHeight, delayMs) : null;
-        const rollingBuf = trimApngStream ? new Uint8Array(outWidth * outHeight * 4) : null;
-        const fallbackFrames: Uint8Array[] = (trimApngStream || trimGifStream) ? [] : new Array(totalFrames);
+        const trimStream = createAnimEncoder(outWidth, outHeight);
+        const rollingBuf = trimStream ? new Uint8Array(outWidth * outHeight * 4) : null;
+        const fallbackFrames: Uint8Array[] = trimStream ? [] : new Array(totalFrames);
 
-        await emitProgress(78, `Encoding trimmed ${outWidth}x${outHeight} ${animFormat.toUpperCase()}`);
+        await emitProgress(78, `Encoding trimmed ${outWidth}x${outHeight} ${fmtTag}`);
         for (let i = 0; i < totalFrames; i++) {
           const tight = tightCrops[i];
           const frameBuf = rollingBuf || new Uint8Array(outWidth * outHeight * 4);
@@ -751,20 +755,14 @@ export class RenderPipeline {
 
           if (trimPreviewStream) {
             const pFrame = downsampleRgbaForPreview(frameBuf, outWidth, outHeight, trimDispW, trimDispH, trimPreviewReusable);
-            if (trimPreviewStream instanceof ApngStreamEncoder) {
-              await trimPreviewStream.pushFrame(pFrame);
-            } else {
-              await trimPreviewStream.pushFrame(pFrame, trimPreviewReusable === undefined);
-            }
+            await trimPreviewStream.pushFrame(pFrame);
           }
 
           // Release retained tight crop buffer eagerly as we encode
           tight.crop = new Uint8Array(0);
 
-          if (trimApngStream) {
-            await trimApngStream.pushFrame(frameBuf, cropRoi);
-          } else if (trimGifStream) {
-            await trimGifStream.pushFrame(frameBuf, true);
+          if (trimStream) {
+            await trimStream.pushFrame(frameBuf, cropRoi);
           } else {
             fallbackFrames[i] = frameBuf;
           }
@@ -777,14 +775,17 @@ export class RenderPipeline {
           }
         }
 
-        if (trimApngStream) {
-          await emitProgress(92, 'Finishing 32-bit Lossless APNG stream');
-          const encoded = await trimApngStream.finish(emitFinishProgress('Finalizing APNG'));
+        if (trimStream) {
+          await emitProgress(92, `Finishing ${fmtTag} stream`);
+          const encoded = await trimStream.finish(emitFinishProgress(`Finalizing ${fmtTag}`));
           fileByteLength = encoded.bytes.byteLength;
           animDataUrl = encoded.dataUrl;
-        } else if (trimGifStream) {
-          await emitProgress(92, 'Finalizing GIF stream');
-          const encoded = await trimGifStream.finish(emitFinishProgress('Finalizing GIF'));
+        } else if (animFormat === 'webp') {
+          await emitProgress(92, 'Encoding Animated WebP');
+          const encoded = await encodeWebpFrames(fallbackFrames, outWidth, outHeight, delayMs, {
+            lossless: webpLossless,
+            quality: webpQuality,
+          });
           fileByteLength = encoded.bytes.byteLength;
           animDataUrl = encoded.dataUrl;
         } else {
@@ -799,19 +800,17 @@ export class RenderPipeline {
           const prevEncoded = await trimPreviewStream.finish();
           displayDataUrl = prevEncoded.dataUrl;
         }
-      } else if (apngStream) {
-        await emitProgress(92, 'Finishing 32-bit Lossless APNG stream');
-        const encoded = await apngStream.finish(emitFinishProgress('Finalizing APNG'));
+      } else if (animStream) {
+        await emitProgress(92, `Finishing ${fmtTag} stream`);
+        const encoded = await animStream.finish(emitFinishProgress(`Finalizing ${fmtTag}`));
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
-      } else if (gifStream) {
-        await emitProgress(92, 'Finalizing GIF stream');
-        const encoded = await gifStream.finish(emitFinishProgress('Finalizing GIF'));
-        fileByteLength = encoded.bytes.byteLength;
-        animDataUrl = encoded.dataUrl;
-      } else if (animFormat === 'gif') {
-        await emitProgress(92, 'Quantizing RGB444 palette & encoding GIF');
-        const encoded = await encodeGifFrames(allFramesRgba, outWidth, outHeight, delayMs);
+      } else if (animFormat === 'webp') {
+        await emitProgress(92, 'Encoding Animated WebP');
+        const encoded = await encodeWebpFrames(allFramesRgba, outWidth, outHeight, delayMs, {
+          lossless: webpLossless,
+          quality: webpQuality,
+        });
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
       } else {
@@ -830,10 +829,13 @@ export class RenderPipeline {
       const encMs = performance.now() - tEncStart;
 
       const renderTimeMs = performance.now() - startTime;
-      await emitProgress(100, `${animFormat.toUpperCase()} render complete`);
+      const qualityDesc = animFormat === 'webp'
+        ? (webpLossless ? '32-bit lossless' : `HQ q${webpQuality}`)
+        : 'lossless truecolor';
+      await emitProgress(100, `${fmtTag} render complete`);
       await emitLog(
         'Done',
-        `${animFormat.toUpperCase()} export finished in ${(renderTimeMs / 1000).toFixed(2)}s (${totalFrames} frames, ${(fileByteLength / 1024).toFixed(1)} KB ${animFormat === 'apng' ? 'lossless truecolor' : 'palette'} ready) [skin=${(skinMs / 1000).toFixed(2)}s, cam=${(camMs / 1000).toFixed(2)}s, rast=${(rastMs / 1000).toFixed(2)}s (gpu=${(gpuMs / 1000).toFixed(2)}s, q=${(pushMs / 1000).toFixed(2)}s, ui=${(uiMs / 1000).toFixed(2)}s), enc=${(encMs / 1000).toFixed(2)}s]`,
+        `${fmtTag} export finished in ${(renderTimeMs / 1000).toFixed(2)}s (${totalFrames} frames, ${formatFileSize(fileByteLength)} ${qualityDesc} ready) [skin=${(skinMs / 1000).toFixed(2)}s, cam=${(camMs / 1000).toFixed(2)}s, rast=${(rastMs / 1000).toFixed(2)}s (gpu=${(gpuMs / 1000).toFixed(2)}s, q=${(pushMs / 1000).toFixed(2)}s, ui=${(uiMs / 1000).toFixed(2)}s), enc=${(encMs / 1000).toFixed(2)}s]`,
         undefined,
         'success'
       );
@@ -843,15 +845,16 @@ export class RenderPipeline {
         width: outWidth,
         height: outHeight,
         renderTimeMs,
-        isGif: animFormat === 'gif',
         isAnimated: true,
         animFormat,
+        webpLossless,
         dataUrl: animDataUrl,
         displayDataUrl,
         staticPreviewRgba: firstDisplayRgba || undefined,
         staticPreviewWidth: staticDisplayW || undefined,
         staticPreviewHeight: staticDisplayH || undefined,
         frameCount: totalFrames,
+        fileSizeBytes: fileByteLength,
       };
     }
 
@@ -882,7 +885,6 @@ export class RenderPipeline {
         width: settings.width,
         height: settings.height,
         renderTimeMs: performance.now() - startTime,
-        isGif: false,
         isAnimated: false,
       };
     }
@@ -1045,7 +1047,6 @@ export class RenderPipeline {
       width: outputWidth,
       height: outputHeight,
       renderTimeMs,
-      isGif: false,
       isAnimated: false,
     };
   }

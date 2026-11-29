@@ -1,6 +1,8 @@
 import React, { useRef } from 'react';
-import { Download, Upload, Play, Image as ImageIcon, Save, RefreshCw, PanelLeft, Film } from 'lucide-react';
+import { Download, Upload, Play, Image as ImageIcon, Save, RefreshCw, PanelLeft } from 'lucide-react';
 import { DecodedTexture } from '../engine/unityBundle';
+import { AnimFormat } from '../engine/types';
+import { formatFileSize } from '../engine/animEncoder';
 
 interface HeaderProps {
   npId: string;
@@ -14,10 +16,11 @@ interface HeaderProps {
   bundleImages?: DecodedTexture[];
   selectedImageName?: string | null;
   onSelectBundleImage?: (name: string) => void;
-  isGif?: boolean;
+  renderedAnimFormat?: AnimFormat | null;
   isGifRange?: boolean;
   frameCount?: number;
-  animFormat?: 'apng' | 'gif';
+  animFormat?: AnimFormat;
+  fileSizeBytes?: number | null;
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
   onDownloadAndLoad: () => void;
@@ -33,22 +36,21 @@ export const Header: React.FC<HeaderProps> = ({
   isLoading,
   isRendering,
   progressPercent,
-  stageName,
   hasBundle,
   hasRenderedImage,
   bundleImages,
   selectedImageName,
   onSelectBundleImage,
-  isGif,
+  renderedAnimFormat,
   isGifRange,
   frameCount,
-  animFormat = 'apng',
+  animFormat = 'webp',
+  fileSizeBytes,
   isSidebarOpen,
   onToggleSidebar,
   onDownloadAndLoad,
   onLoadLocalFile,
   onRender,
-  onRenderSequence,
   onSavePng,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -196,8 +198,8 @@ export const Header: React.FC<HeaderProps> = ({
           className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-medium transition-colors disabled:opacity-40 shadow-sm"
           title={
             isGifRange
-              ? animFormat === 'gif'
-                ? `Render ${frameCount} frames as animated GIF`
+              ? animFormat === 'webp'
+                ? `Render ${frameCount} frames as Animated WebP (32-bit RGBA)`
                 : `Render ${frameCount} frames as Animated PNG (32-bit lossless)`
               : 'Render still image'
           }
@@ -211,26 +213,38 @@ export const Header: React.FC<HeaderProps> = ({
             {isRendering
               ? 'Rendering...'
               : isGifRange
-              ? `Render ${animFormat === 'gif' ? 'GIF' : 'APNG'} (${frameCount}f)`
+              ? `Render ${animFormat === 'webp' ? 'WEBP' : 'APNG'} (${frameCount}f)`
               : 'Render'}
           </span>
         </button>
 
-        <button
-          onClick={onSavePng}
-          disabled={!hasRenderedImage}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-emerald-400 text-xs font-medium transition-colors disabled:opacity-30"
-          title={
-            isGif
-              ? 'Export animated GIF to disk'
-              : isGifRange
-              ? 'Export Animated PNG to disk'
-              : 'Export PNG to disk'
-          }
-        >
-          <Save className="w-3.5 h-3.5" />
-          <span>{isGif ? 'Save GIF' : isGifRange ? 'Save APNG' : 'Save PNG'}</span>
-        </button>
+        {(() => {
+          const saveLabel = selectedImageName || !renderedAnimFormat
+            ? 'Save PNG'
+            : renderedAnimFormat === 'webp'
+            ? 'Save WEBP'
+            : 'Save APNG';
+          const sizeSuffix = hasRenderedImage && fileSizeBytes != null && fileSizeBytes > 0
+            ? ` (${formatFileSize(fileSizeBytes)})`
+            : '';
+          return (
+            <button
+              onClick={onSavePng}
+              disabled={!hasRenderedImage}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-emerald-400 text-xs font-medium transition-colors disabled:opacity-30"
+              title={
+                selectedImageName || !renderedAnimFormat
+                  ? `Export PNG to disk${sizeSuffix}`
+                  : renderedAnimFormat === 'webp'
+                  ? `Export Animated WebP to disk${sizeSuffix}`
+                  : `Export Animated PNG to disk${sizeSuffix}`
+              }
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saveLabel}{sizeSuffix}</span>
+            </button>
+          );
+        })()}
       </div>
 
       {/* Progress Line */}

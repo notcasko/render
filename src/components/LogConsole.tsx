@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { LogEntry, RenderHistoryItem } from '../engine/types';
+import { formatFileSize } from '../engine/animEncoder';
 import { Terminal, Copy, Trash2, ArrowDownCircle, ChevronUp, ChevronDown, Check, Eye } from 'lucide-react';
 
 interface LogConsoleProps {
@@ -173,12 +174,11 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
                 <div className="text-[10px] font-mono text-gray-300 group-hover:text-rose-300 font-medium">
                   #{idx + 1}{' '}
                   {item.isAnimated
-                    ? item.animFormat === 'gif'
-                      ? `GIF (${item.frameCount}f)`
+                    ? item.animFormat === 'webp'
+                      ? `WEBP (${item.frameCount}f)`
                       : `APNG (${item.frameCount}f)`
-                    : item.isGif
-                    ? `GIF (${item.frameCount}f)`
                     : `${item.width}x${item.height}`}
+                  {item.fileSizeBytes ? ` • ${formatFileSize(item.fileSizeBytes)}` : ''}
                 </div>
                 <div className="text-[9px] text-gray-500 font-mono">
                   {item.clip} ({item.timestamp})

@@ -12,7 +12,11 @@ export default defineConfig({
     port: 5173,
     host: true,
   },
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
     include: ['unity-asset-reader', 'unity-asset-reader-texture'],
+    exclude: ['@jsquash/webp'],
   },
 });

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AnimFormat,
   ClipInfo,
   RenderSettings,
   SelectionOptions,
@@ -39,8 +40,10 @@ interface ControlsPanelProps {
   onOpenPreviewInMain: (url: string) => void;
   trimTransparent: boolean;
   setTrimTransparent: (val: boolean) => void;
-  animFormat: 'apng' | 'gif';
-  setAnimFormat: (val: 'apng' | 'gif') => void;
+  animFormat: AnimFormat;
+  setAnimFormat: (val: AnimFormat) => void;
+  webpLossless: boolean;
+  setWebpLossless: (val: boolean) => void;
   isRendering: boolean;
   disabled?: boolean;
 }
@@ -74,6 +77,8 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   setTrimTransparent,
   animFormat,
   setAnimFormat,
+  webpLossless,
+  setWebpLossless,
   isRendering,
   disabled,
 }) => {
@@ -453,6 +458,19 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
+                    onClick={() => setAnimFormat('webp')}
+                    disabled={disabled}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                      animFormat === 'webp'
+                        ? 'bg-rose-950/90 border border-rose-500 text-rose-200 font-semibold shadow-sm'
+                        : 'bg-[#18121b] border border-[#35233b] text-gray-400 hover:text-gray-200'
+                    }`}
+                    title="Animated WebP: 32-bit RGBA colors + full 8-bit smooth alpha with smaller file size"
+                  >
+                    WebP (32-bit)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setAnimFormat('apng')}
                     disabled={disabled}
                     className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
@@ -460,29 +478,50 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                         ? 'bg-rose-950/90 border border-rose-500 text-rose-200 font-semibold shadow-sm'
                         : 'bg-[#18121b] border border-[#35233b] text-gray-400 hover:text-gray-200'
                     }`}
-                    title="Animated PNG: Truecolor 32-bit RGBA lossless, no color cutting"
+                    title="Animated PNG: Truecolor 32-bit RGBA lossless"
                   >
                     APNG (32-bit)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAnimFormat('gif')}
-                    disabled={disabled}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
-                      animFormat === 'gif'
-                        ? 'bg-rose-950/90 border border-rose-500 text-rose-200 font-semibold shadow-sm'
-                        : 'bg-[#18121b] border border-[#35233b] text-gray-400 hover:text-gray-200'
-                    }`}
-                    title="GIF: 256-color indexed palette"
-                  >
-                    GIF (8-bit)
                   </button>
                 </div>
               </div>
 
+              {animFormat === 'webp' && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-gray-500 text-[10px] font-medium">WebP Mode:</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setWebpLossless(true)}
+                      disabled={disabled}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                        webpLossless
+                          ? 'bg-rose-950/90 border border-rose-500 text-rose-200 font-semibold shadow-sm'
+                          : 'bg-[#18121b] border border-[#35233b] text-gray-400 hover:text-gray-200'
+                      }`}
+                      title="Bit-exact 32-bit RGBA lossless WebP (VP8L)"
+                    >
+                      Lossless
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWebpLossless(false)}
+                      disabled={disabled}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                        !webpLossless
+                          ? 'bg-rose-950/90 border border-rose-500 text-rose-200 font-semibold shadow-sm'
+                          : 'bg-[#18121b] border border-[#35233b] text-gray-400 hover:text-gray-200'
+                      }`}
+                      title="High-quality compact WebP (q95 color + 100% lossless alpha)"
+                    >
+                      Compact HQ
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between text-[11px]">
                 <span className="text-gray-400 font-medium">
-                  {animFormat === 'apng' ? 'APNG Frames:' : 'GIF Frames:'}
+                  Frames:
                 </span>
                 <span className="font-mono text-xs">
                   {gifStartFrame === gifEndFrame ? (
@@ -527,7 +566,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                   }
                     [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-rose-500 [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-md
                     [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-rose-500 [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-white [&::-moz-range-thumb]:cursor-pointer [&::-moz-range-thumb]:shadow-md`}
-                  title={`GIF Start Frame: ${gifStartFrame}`}
+                  title={`Start Frame: ${gifStartFrame}`}
                 />
 
                 {/* End handle */}
@@ -546,7 +585,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                   }
                     [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-rose-400 [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-md
                     [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-rose-400 [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-white [&::-moz-range-thumb]:cursor-pointer [&::-moz-range-thumb]:shadow-md`}
-                  title={`GIF End Frame: ${gifEndFrame}`}
+                  title={`End Frame: ${gifEndFrame}`}
                 />
               </div>
 

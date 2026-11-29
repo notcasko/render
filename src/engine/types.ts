@@ -8,7 +8,7 @@ export type TextureFilter = 'nearest' | 'bilinear';
 export type FocusMode = 'largest_component' | 'alpha_bbox';
 export type ViewAxes = 'zy' | 'xy';
 export type GifCenter = 'body' | 'all' | 'eye' | 'none';
-export type AnimFormat = 'apng' | 'gif';
+export type AnimFormat = 'webp' | 'apng';
 
 export interface ClipInfo {
   name: string;
@@ -36,6 +36,8 @@ export interface RenderSettings {
   gifStartFrame?: number;
   gifEndFrame?: number;
   animFormat?: AnimFormat;
+  webpLossless?: boolean;
+  webpQuality?: number;
 }
 
 export interface SelectionOptions {
@@ -165,10 +167,11 @@ export interface RenderHistoryItem {
   thumbnailUrl?: string;
   isFastPreview: boolean;
   renderTimeMs: number;
-  isGif?: boolean;
   isAnimated?: boolean;
   animFormat?: AnimFormat;
+  webpLossless?: boolean;
   frameCount?: number;
+  fileSizeBytes?: number;
 }
 
 export interface LogEntry {

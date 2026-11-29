@@ -1,4 +1,5 @@
 import {
+  AnimFormat,
   LogCallback,
   PreviewCallback,
   ProgressCallback,
@@ -14,9 +15,9 @@ import { getGlRasterizer, PixelRoi, rasterizeFrameFast } from './glRasterizer';
 import {
   ApngStreamEncoder,
   encodeApngFrames,
-  encodeGifFrames,
-  GifStreamEncoder,
+  encodeWebpFrames,
   supportsNativeDeflate,
+  WebpStreamEncoder,
 } from './animEncoder';
 
 // Particle sprite coordinate definitions inside FGO particle texture atlases (e.g. 406000_tex01 / tex02)
@@ -94,11 +95,11 @@ export interface SequenceResult {
   width: number;
   height: number;
   renderTimeMs: number;
-  isGif: boolean;
   isAnimated: boolean;
-  animFormat: 'apng' | 'gif';
+  animFormat: AnimFormat;
   dataUrl: string;
   frameCount: number;
+  fileSizeBytes: number;
 }
 
 export async function renderChoreographedSequence(
@@ -110,7 +111,9 @@ export async function renderChoreographedSequence(
   trimTransparentOption: boolean = false
 ): Promise<SequenceResult> {
   const startTime = performance.now();
-  const animFormat = settings.animFormat || 'apng';
+  const animFormat: AnimFormat = settings.animFormat || 'webp';
+  const webpLossless = settings.webpLossless ?? true;
+  const webpQuality = settings.webpQuality ?? 95;
   const targetW = settings.width;
   const targetH = settings.height;
 
@@ -146,11 +149,14 @@ export async function renderChoreographedSequence(
 
   const fps = 26.0;
   const delayMs = Math.round(1000 / fps);
-  const useStreamApng = animFormat === 'apng' && !trimTransparentOption && supportsNativeDeflate();
-  const useStreamGif = animFormat === 'gif' && !trimTransparentOption;
-  const apngStream = useStreamApng ? new ApngStreamEncoder(targetW, targetH, delayMs) : null;
-  const gifStream = useStreamGif ? new GifStreamEncoder(targetW, targetH, delayMs) : null;
-  const reusableRgba = apngStream ? new Uint8Array(targetW * targetH * 4) : undefined;
+  const animStream: ApngStreamEncoder | WebpStreamEncoder | null = !trimTransparentOption
+    ? (animFormat === 'webp'
+        ? new WebpStreamEncoder(targetW, targetH, delayMs, { lossless: webpLossless, quality: webpQuality })
+        : supportsNativeDeflate()
+        ? new ApngStreamEncoder(targetW, targetH, delayMs)
+        : null)
+    : null;
+  const reusableRgba = animStream ? new Uint8Array(targetW * targetH * 4) : undefined;
   const frameRoi: PixelRoi = { x: 0, y: 0, w: targetW, h: targetH };
   const fullRoi: PixelRoi = { x: 0, y: 0, w: targetW, h: targetH };
   let firstFrameRgba: Uint8Array | null = null;
@@ -170,10 +176,8 @@ export async function renderChoreographedSequence(
   const pushOutputFrame = async (frameRgba: Uint8Array, roi?: PixelRoi) => {
     if (producedFrames === 0) firstFrameRgba = frameRgba.slice();
     producedFrames++;
-    if (apngStream) {
-      await apngStream.pushFrame(frameRgba, roi);
-    } else if (gifStream) {
-      await gifStream.pushFrame(frameRgba, true);
+    if (animStream) {
+      await animStream.pushFrame(frameRgba, roi);
     } else {
       allFramesRgba.push(frameRgba);
     }
@@ -504,7 +508,7 @@ export async function renderChoreographedSequence(
   let finalFrames = allFramesRgba;
   let outWidth = targetW;
   let outHeight = targetH;
-  if (!apngStream && !gifStream && trimTransparentOption) {
+  if (!animStream && trimTransparentOption) {
     const trimmed = trimFramesUnion(allFramesRgba, targetW, targetH);
     finalFrames = trimmed.trimmedFrames;
     outWidth = trimmed.width;
@@ -513,6 +517,7 @@ export async function renderChoreographedSequence(
 
   const totalFrames = producedFrames;
   let animDataUrl = '';
+  let fileByteLength = 0;
   let lastFinishUi = performance.now();
   const emitFinish = (verb: string) => (done: number, tot: number) => {
     const now = performance.now();
@@ -522,23 +527,26 @@ export async function renderChoreographedSequence(
     }
   };
 
-  if (apngStream) {
-    onProgress?.(92, 'Finishing 32-bit Lossless APNG stream...');
-    const encoded = await apngStream.finish(emitFinish('Finalizing APNG'));
+  if (animStream) {
+    const fmtName = animFormat.toUpperCase();
+    onProgress?.(92, `Finishing ${fmtName} stream...`);
+    const encoded = await animStream.finish(emitFinish(`Finalizing ${fmtName}`));
     animDataUrl = encoded.dataUrl;
-  } else if (gifStream) {
-    onProgress?.(92, 'Finalizing GIF stream...');
-    const encoded = await gifStream.finish(emitFinish('Finalizing GIF'));
+    fileByteLength = encoded.bytes.byteLength;
+  } else if (animFormat === 'webp') {
+    onProgress?.(92, 'Encoding Animated WebP...');
+    const encoded = await encodeWebpFrames(finalFrames, outWidth, outHeight, delayMs, {
+      lossless: webpLossless,
+      quality: webpQuality,
+    });
     animDataUrl = encoded.dataUrl;
-  } else if (animFormat === 'gif') {
-    onProgress?.(92, 'Encoding GIF Palette...');
-    const encoded = await encodeGifFrames(finalFrames, outWidth, outHeight, delayMs);
-    animDataUrl = encoded.dataUrl;
+    fileByteLength = encoded.bytes.byteLength;
   } else {
     onProgress?.(92, 'Encoding Lossless 32-bit APNG...');
     await yieldToMain();
     const encoded = await encodeApngFrames(finalFrames, outWidth, outHeight, delayMs);
     animDataUrl = encoded.dataUrl;
+    fileByteLength = encoded.bytes.byteLength;
   }
 
   const renderTimeMs = performance.now() - startTime;
@@ -554,10 +562,10 @@ export async function renderChoreographedSequence(
     width: outWidth,
     height: outHeight,
     renderTimeMs,
-    isGif: animFormat === 'gif',
     isAnimated: true,
     animFormat,
     dataUrl: animDataUrl,
     frameCount: totalFrames,
+    fileSizeBytes: fileByteLength,
   };
 }

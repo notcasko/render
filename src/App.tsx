@@ -6,7 +6,7 @@ import { LogConsole } from './components/LogConsole';
 import { ServantSidebar } from './components/ServantSidebar';
 import { UndressModal } from './components/UndressModal';
 import { RenderPipeline } from './engine/pipeline';
-import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions, BoneBranchInfo, RootInfo, ClipSummary } from './engine/types';
+import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions, BoneBranchInfo, RootInfo, ClipSummary, AnimFormat } from './engine/types';
 import { TextureIsland } from './engine/textureIslands';
 import { DecodedTexture, decodedTextureToDataUrl } from './engine/unityBundle';
 
@@ -20,6 +20,17 @@ function rgbaToPngDataUrl(rgba: Uint8Array, width: number, height: number): stri
   imgData.data.set(rgba);
   ctx.putImageData(imgData, 0, 0);
   return canvas.toDataURL('image/png');
+}
+
+function estimateDataUrlBytes(url: string | null | undefined): number | null {
+  if (!url) return null;
+  const marker = ';base64,';
+  const idx = url.indexOf(marker);
+  if (idx < 0) return null;
+  const b64 = url.slice(idx + marker.length);
+  if (!b64.length) return null;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
 }
 
 export const App: React.FC = () => {
@@ -40,8 +51,10 @@ export const App: React.FC = () => {
   const [currentClipInfo, setCurrentClipInfo] = useState<ClipInfo | null>(null);
   const [gifStartFrame, setGifStartFrame] = useState<number>(0);
   const [gifEndFrame, setGifEndFrame] = useState<number>(0);
-  const [animFormat, setAnimFormat] = useState<'apng' | 'gif'>('apng');
-  const [isGifResult, setIsGifResult] = useState<boolean>(false);
+  const [animFormat, setAnimFormat] = useState<AnimFormat>('webp');
+  const [webpLossless, setWebpLossless] = useState<boolean>(true);
+  const [renderedAnimFormat, setRenderedAnimFormat] = useState<AnimFormat | null>(null);
+  const [renderedFileSizeBytes, setRenderedFileSizeBytes] = useState<number | null>(null);
   const [isSequenceResult, setIsSequenceResult] = useState<boolean>(false);
   const [sequenceFrameCount, setSequenceFrameCount] = useState<number>(0);
 
@@ -61,7 +74,9 @@ export const App: React.FC = () => {
     gifCenter: 'body',
     targetFrame: 0,
     targetTime: null,
-    animFormat: 'apng',
+    animFormat: 'webp',
+    webpLossless: true,
+    webpQuality: 95,
   });
 
   const [selection, setSelection] = useState<SelectionOptions>({
@@ -215,7 +230,8 @@ export const App: React.FC = () => {
     setStaticFallbackUrl(url);
     setIsViewportAnimated(false);
     setRenderedDims({ width: tex.width, height: tex.height });
-    setIsGifResult(false);
+    setRenderedAnimFormat(null);
+    setRenderedFileSizeBytes(estimateDataUrlBytes(url));
     setSelectedImageName(tex.name);
 
     addLog(
@@ -331,6 +347,7 @@ export const App: React.FC = () => {
             gifStartFrame: gifStartFrame,
             gifEndFrame: gifStartFrame, // Single frame for fast preview
             animFormat,
+            webpLossless,
           }
         : {
             ...settings,
@@ -339,6 +356,7 @@ export const App: React.FC = () => {
             gifStartFrame: currentClipInfo?.hasAnimation ? gifStartFrame : undefined,
             gifEndFrame: currentClipInfo?.hasAnimation ? gifEndFrame : undefined,
             animFormat,
+            webpLossless,
           };
 
       let localFastPreview = '';
@@ -366,10 +384,8 @@ export const App: React.FC = () => {
       let url = '';
       if (result.isAnimated && result.dataUrl) {
         url = result.dataUrl;
-        setIsGifResult(result.animFormat === 'gif');
       } else {
         url = rgbaToPngDataUrl(result.rgba, result.width, result.height);
-        setIsGifResult(false);
       }
 
       const displayUrl = result.displayDataUrl || url;
@@ -377,6 +393,9 @@ export const App: React.FC = () => {
         ? rgbaToPngDataUrl(result.staticPreviewRgba, result.staticPreviewWidth, result.staticPreviewHeight)
         : (localFastPreview || (!result.isAnimated ? url : ''));
       const thumbUrl = staticStillUrl || displayUrl || url;
+      const resolvedFileSizeBytes = result.isAnimated
+        ? (result.fileSizeBytes ?? null)
+        : estimateDataUrlBytes(url);
 
       if (isFastPreviewOnly) {
         setFastPreviewDataUrl(url);
@@ -387,6 +406,8 @@ export const App: React.FC = () => {
         setStaticFallbackUrl(staticStillUrl || null);
         setIsViewportAnimated(Boolean(result.isAnimated));
         setRenderedDims({ width: result.width, height: result.height });
+        setRenderedAnimFormat(result.isAnimated ? (result.animFormat || animFormat) : null);
+        setRenderedFileSizeBytes(resolvedFileSizeBytes);
 
         // Update texture islands for Undress modal
         try {
@@ -409,14 +430,17 @@ export const App: React.FC = () => {
           thumbnailUrl: thumbUrl,
           isFastPreview: false,
           renderTimeMs: result.renderTimeMs,
-          isGif: result.animFormat === 'gif',
           isAnimated: result.isAnimated,
           animFormat: result.animFormat,
+          webpLossless: result.webpLossless,
           frameCount: result.frameCount,
+          fileSizeBytes: resolvedFileSizeBytes ?? undefined,
         };
         setRenderHistory((prev) => [item, ...prev]);
         const typeLabel = result.isAnimated
-          ? (result.animFormat === 'gif' ? `GIF (${result.frameCount}f)` : `APNG (${result.frameCount}f, 32-bit lossless)`)
+          ? (result.animFormat === 'webp'
+              ? `WebP (${result.frameCount}f, ${result.webpLossless ? '32-bit lossless' : 'HQ q95'})`
+              : `APNG (${result.frameCount}f, 32-bit lossless)`)
           : 'Still PNG';
         addLog(
           'Preview',
@@ -448,6 +472,7 @@ export const App: React.FC = () => {
         {
           ...settings,
           animFormat,
+          webpLossless,
         },
         (pct, stage) => {
           setProgressPercent(pct);
@@ -467,7 +492,8 @@ export const App: React.FC = () => {
       setStaticFallbackUrl(null);
       setIsViewportAnimated(true);
       setRenderedDims({ width: result.width, height: result.height });
-      setIsGifResult(result.animFormat === 'gif');
+      setRenderedAnimFormat(result.animFormat);
+      setRenderedFileSizeBytes(result.fileSizeBytes);
       setSequenceFrameCount(result.frameCount || 96);
 
       const histId = `hist-seq-${Date.now()}`;
@@ -482,10 +508,11 @@ export const App: React.FC = () => {
         thumbnailUrl: fastPreviewDataUrl || result.dataUrl,
         isFastPreview: false,
         renderTimeMs: result.renderTimeMs,
-        isGif: result.animFormat === 'gif',
         isAnimated: true,
         animFormat: result.animFormat,
+        webpLossless,
         frameCount: result.frameCount,
+        fileSizeBytes: result.fileSizeBytes,
       };
       setRenderHistory((prev) => [item, ...prev]);
 
@@ -511,7 +538,8 @@ export const App: React.FC = () => {
     setViewportDisplayUrl(item.displayDataUrl || item.dataUrl);
     setStaticFallbackUrl(item.thumbnailUrl || null);
     setIsViewportAnimated(Boolean(item.isAnimated));
-    setIsGifResult(Boolean(item.isGif));
+    setRenderedAnimFormat(item.isAnimated ? (item.animFormat || 'webp') : null);
+    setRenderedFileSizeBytes(item.fileSizeBytes ?? estimateDataUrlBytes(item.dataUrl));
     setRenderedDims({ width: item.width, height: item.height });
     setRenderTimeMs(item.renderTimeMs);
     addLog(
@@ -542,14 +570,13 @@ export const App: React.FC = () => {
     if (!finalImageDataUrl) return;
     const a = document.createElement('a');
     a.href = finalImageDataUrl;
-    const isAnimated = (currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame) || isSequenceResult;
     if (selectedImageName) {
       a.download = `fgo_${npId || 'bundle'}_tex_${selectedImageName}.png`;
-    } else if (isGifResult) {
+    } else if (renderedAnimFormat === 'webp') {
       a.download = isSequenceResult
-        ? `fgo_${npId || 'bundle'}_np_sequence.gif`
-        : `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.gif`;
-    } else if (isAnimated) {
+        ? `fgo_${npId || 'bundle'}_np_sequence.webp`
+        : `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.webp`;
+    } else if (renderedAnimFormat === 'apng') {
       a.download = isSequenceResult
         ? `fgo_${npId || 'bundle'}_np_sequence.png`
         : `fgo_${npId}_${selectedClip}_apng_f${gifStartFrame}-${gifEndFrame}.png`;
@@ -559,7 +586,13 @@ export const App: React.FC = () => {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    const savedType = selectedImageName ? 'Texture PNG' : isGifResult ? 'GIF' : isAnimated ? 'APNG' : 'PNG';
+    const savedType = selectedImageName
+      ? 'Texture PNG'
+      : renderedAnimFormat === 'webp'
+      ? 'Animated WebP'
+      : renderedAnimFormat === 'apng'
+      ? 'APNG'
+      : 'PNG';
     addLog('Done', `Saved ${savedType}: ${a.download}`, undefined, 'success');
   };
 
@@ -588,10 +621,11 @@ export const App: React.FC = () => {
         bundleImages={bundleImages}
         selectedImageName={selectedImageName}
         onSelectBundleImage={handleSelectBundleImage}
-        isGif={isGifResult}
+        renderedAnimFormat={renderedAnimFormat}
         isGifRange={Boolean((currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame) || isSequenceResult)}
         frameCount={isSequenceResult ? (sequenceFrameCount || 96) : (gifEndFrame - gifStartFrame + 1)}
         animFormat={animFormat}
+        fileSizeBytes={renderedFileSizeBytes}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
         onDownloadAndLoad={handleDownloadAndLoad}
@@ -666,11 +700,15 @@ export const App: React.FC = () => {
             setViewportDisplayUrl(url);
             setStaticFallbackUrl(url);
             setIsViewportAnimated(false);
+            setRenderedAnimFormat(null);
+            setRenderedFileSizeBytes(estimateDataUrlBytes(url));
           }}
           trimTransparent={trimTransparent}
           setTrimTransparent={setTrimTransparent}
           animFormat={animFormat}
           setAnimFormat={setAnimFormat}
+          webpLossless={webpLossless}
+          setWebpLossless={setWebpLossless}
           isRendering={isRendering}
           disabled={isLoading || isRendering}
         />

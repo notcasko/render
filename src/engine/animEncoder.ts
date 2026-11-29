@@ -1,7 +1,8 @@
 import UPNG from 'upng-js';
-import { encodeSingleGifFrame } from './gifWorker';
 import type { PixelRoi } from './glRasterizer';
 import { yieldToMain } from './rasterizer';
+import { encodeSingleWebpFrame, ensureWebpEncoderReady } from './webpWorker';
+export { ensureWebpEncoderReady };
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunks: string[] = [];
@@ -156,148 +157,399 @@ function getPoolConcurrency(): number {
   return Math.max(2, Math.min(10, hc));
 }
 
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(1)} MB`;
+}
+
 // ============================================================================
-// GIF STREAMING & WORKER-PARALLEL ENCODING
+// SHARED FRAME DIFFING & RECT UTILITIES (APNG + WEBP)
 // ============================================================================
 
-interface GifWorkerReq {
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x04030201]).buffer)[0] === 0x01;
+
+interface AnimFrameRect {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+  blend: number;
+}
+
+function computeRoiScanWindow(
+  idx: number,
+  w: number,
+  h: number,
+  roiHint?: PixelRoi,
+  prevRoi?: PixelRoi | null
+): { scanX0: number; scanY0: number; scanX1: number; scanY1: number; useRoi: boolean } {
+  let scanX0 = 0;
+  let scanY0 = 0;
+  let scanX1 = w;
+  let scanY1 = h;
+  const useRoi = Boolean(idx > 0 && roiHint && prevRoi);
+  if (idx > 0 && roiHint && prevRoi) {
+    const aOk = roiHint.w > 0 && roiHint.h > 0;
+    const bOk = prevRoi.w > 0 && prevRoi.h > 0;
+    if (aOk && bOk) {
+      scanX0 = Math.max(0, Math.min(roiHint.x, prevRoi.x));
+      scanY0 = Math.max(0, Math.min(roiHint.y, prevRoi.y));
+      scanX1 = Math.min(w, Math.max(roiHint.x + roiHint.w, prevRoi.x + prevRoi.w));
+      scanY1 = Math.min(h, Math.max(roiHint.y + roiHint.h, prevRoi.y + prevRoi.h));
+    } else if (aOk) {
+      scanX0 = Math.max(0, roiHint.x);
+      scanY0 = Math.max(0, roiHint.y);
+      scanX1 = Math.min(w, roiHint.x + roiHint.w);
+      scanY1 = Math.min(h, roiHint.y + roiHint.h);
+    } else if (bOk) {
+      scanX0 = Math.max(0, prevRoi.x);
+      scanY0 = Math.max(0, prevRoi.y);
+      scanX1 = Math.min(w, prevRoi.x + prevRoi.w);
+      scanY1 = Math.min(h, prevRoi.y + prevRoi.h);
+    } else {
+      scanX0 = scanY0 = scanX1 = scanY1 = 0;
+    }
+  }
+  return { scanX0, scanY0, scanX1, scanY1, useRoi };
+}
+
+function updatePrevFrameBuffer(
+  prev32: Uint32Array,
+  cur32: Uint32Array,
+  w: number,
+  scanX0: number,
+  scanY0: number,
+  scanX1: number,
+  scanY1: number,
+  useRoi: boolean
+): void {
+  if (useRoi) {
+    const span = scanX1 - scanX0;
+    if (span > 0) {
+      for (let y = scanY0; y < scanY1; y++) {
+        const row = y * w + scanX0;
+        prev32.set(cur32.subarray(row, row + span), row);
+      }
+    }
+  } else {
+    prev32.set(cur32);
+  }
+}
+
+// ============================================================================
+// WEBP STREAMING & WORKER-PARALLEL ANIMATED MUXER (VP8X + ANIM + ANMF)
+// ============================================================================
+
+export interface WebpEncodeOptions {
+  lossless?: boolean;
+  quality?: number;
+}
+
+interface WebpWorkerReq {
   id: number;
-  isFirst: boolean;
   width: number;
   height: number;
-  delayMs: number;
+  lossless: boolean;
+  quality: number;
   buf: ArrayBuffer;
 }
 
-interface GifWorkerRes {
+interface WebpWorkerRes {
   id: number;
   buf: ArrayBuffer;
+  error?: string;
 }
 
-let cachedGifPool: WorkerTaskPool<GifWorkerReq, GifWorkerRes> | null | undefined = undefined;
+let cachedWebpPool: WorkerTaskPool<WebpWorkerReq, WebpWorkerRes> | null | undefined = undefined;
 
-function getGifWorkerPool(): WorkerTaskPool<GifWorkerReq, GifWorkerRes> | null {
+function getWebpWorkerPool(): WorkerTaskPool<WebpWorkerReq, WebpWorkerRes> | null {
   if (typeof window === 'undefined' || typeof Worker === 'undefined') return null;
-  if (cachedGifPool === undefined) {
-    const pool = new WorkerTaskPool<GifWorkerReq, GifWorkerRes>(
-      () => new Worker(new URL('./gifWorker.ts', import.meta.url), { type: 'module' }),
+  if (cachedWebpPool === undefined) {
+    const pool = new WorkerTaskPool<WebpWorkerReq, WebpWorkerRes>(
+      () => new Worker(new URL('./webpWorker.ts', import.meta.url), { type: 'module' }),
       getPoolConcurrency()
     );
-    cachedGifPool = pool.isUsable() ? pool : null;
-  } else if (cachedGifPool && !cachedGifPool.isUsable()) {
-    cachedGifPool = null;
+    cachedWebpPool = pool.isUsable() ? pool : null;
+  } else if (cachedWebpPool && !cachedWebpPool.isUsable()) {
+    cachedWebpPool = null;
   }
-  return cachedGifPool;
+  return cachedWebpPool;
+}
+
+function writeUint24LE(buf: Uint8Array, offset: number, val: number): void {
+  buf[offset] = val & 0xff;
+  buf[offset + 1] = (val >>> 8) & 0xff;
+  buf[offset + 2] = (val >>> 16) & 0xff;
+}
+
+function writeFourCC(buf: Uint8Array, offset: number, fourcc: string): void {
+  buf[offset] = fourcc.charCodeAt(0);
+  buf[offset + 1] = fourcc.charCodeAt(1);
+  buf[offset + 2] = fourcc.charCodeAt(2);
+  buf[offset + 3] = fourcc.charCodeAt(3);
 }
 
 /**
- * Streams rendered RGBA frames into a parallel Web Worker pool (`gifenc` per-frame
- * quantization + LZW encoding) with transparent single-thread fallback outside browsers.
+ * Extracts raw WebP frame bitstream subchunks (`ALPH`, `VP8 `, `VP8L`) from a single-frame
+ * WebP RIFF container so they can be embedded directly inside an `ANMF` animation frame chunk.
  */
-export class GifStreamEncoder {
+function extractWebpBitstreamChunks(singleWebp: Uint8Array): Uint8Array {
+  if (
+    singleWebp.byteLength < 12 ||
+    singleWebp[0] !== 0x52 || singleWebp[1] !== 0x49 || singleWebp[2] !== 0x46 || singleWebp[3] !== 0x46 ||
+    singleWebp[8] !== 0x57 || singleWebp[9] !== 0x45 || singleWebp[10] !== 0x42 || singleWebp[11] !== 0x50
+  ) {
+    throw new Error('Invalid single-frame WebP RIFF container');
+  }
+
+  const dv = new DataView(singleWebp.buffer, singleWebp.byteOffset, singleWebp.byteLength);
+  const slices: Uint8Array[] = [];
+  let totalEvenLen = 0;
+  let pos = 12;
+
+  while (pos + 8 <= singleWebp.byteLength) {
+    const tag = String.fromCharCode(singleWebp[pos], singleWebp[pos + 1], singleWebp[pos + 2], singleWebp[pos + 3]);
+    const chunkLen = dv.getUint32(pos + 4, true);
+    const paddedChunkSpan = 8 + chunkLen + (chunkLen & 1);
+    if (pos + 8 + chunkLen > singleWebp.byteLength) break;
+
+    if (tag === 'ALPH' || tag === 'VP8 ' || tag === 'VP8L') {
+      const part = new Uint8Array(paddedChunkSpan);
+      part.set(singleWebp.subarray(pos, pos + 8 + chunkLen), 0);
+      slices.push(part);
+      totalEvenLen += paddedChunkSpan;
+    }
+    pos += paddedChunkSpan;
+  }
+
+  if (slices.length === 1) return slices[0];
+  const out = new Uint8Array(totalEvenLen);
+  let off = 0;
+  for (let i = 0; i < slices.length; i++) {
+    out.set(slices[i], off);
+    off += slices[i].byteLength;
+  }
+  return out;
+}
+
+/**
+ * Streams rendered 32-bit RGBA frames into parallel `@jsquash/webp` Web Workers,
+ * applying even-aligned dirty-rect diffs and lossless alpha-preserving OVER blending,
+ * then muxes them into an animated RIFF `.webp` (`VP8X` + `ANIM` + `ANMF`).
+ */
+export class WebpStreamEncoder {
   private readonly width: number;
   private readonly height: number;
   private readonly delayMs: number;
-  private readonly pool: WorkerTaskPool<GifWorkerReq, GifWorkerRes> | null;
-  private readonly fallbackLut: Int16Array | null;
-  private chunks: Uint8Array[] = [];
+  private readonly lossless: boolean;
+  private readonly quality: number;
+  private readonly workerPool: WorkerTaskPool<WebpWorkerReq, WebpWorkerRes> | null;
+  private readonly fallbackMaxConcurrency = 4;
+  private prev32: Uint32Array;
+  private prevRoi: PixelRoi | null = null;
+  private rects: AnimFrameRect[] = [];
+  private rawSingleFrames: Uint8Array[] = [];
   private jobs: Promise<void>[] = [];
+  private activeCount = 0;
+  private waiters: (() => void)[] = [];
+  private roomWaiters: (() => void)[] = [];
   private frameIndex = 0;
 
-  constructor(width: number, height: number, delayMs: number) {
+  constructor(width: number, height: number, delayMs: number, options?: WebpEncodeOptions) {
     this.width = width;
     this.height = height;
-    this.delayMs = delayMs;
-    this.pool = getGifWorkerPool();
-    this.fallbackLut = this.pool ? null : new Int16Array(4096);
+    this.delayMs = Math.min(0xffffff, Math.max(0, Math.round(delayMs)));
+    this.lossless = options?.lossless ?? true;
+    this.quality = options?.quality ?? 95;
+    this.workerPool = getWebpWorkerPool();
+    this.prev32 = new Uint32Array(width * height);
   }
 
-  public async pushFrame(rgba: Uint8Array, canStealBuffer: boolean = false): Promise<void> {
-    const idx = this.frameIndex++;
-    const isFirst = idx === 0;
-    const pool = this.pool;
+  private acquireFallbackSlot(): Promise<void> {
+    if (this.activeCount < this.fallbackMaxConcurrency) {
+      this.activeCount++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.waiters.push(() => {
+        this.activeCount++;
+        resolve();
+      });
+    });
+  }
 
+  private releaseFallbackSlot(): void {
+    this.activeCount--;
+    const next = this.waiters.shift();
+    if (next) next();
+    const room = this.roomWaiters.shift();
+    if (room) room();
+  }
+
+  public async pushFrame(rgba: Uint8Array, roiHint?: PixelRoi): Promise<void> {
+    const idx = this.frameIndex++;
+    const w = this.width;
+    const h = this.height;
+    const cur32 = new Uint32Array(rgba.buffer, rgba.byteOffset, w * h);
+    const { scanX0, scanY0, scanX1, scanY1, useRoi } = computeRoiScanWindow(idx, w, h, roiHint, this.prevRoi);
+
+    const rect: AnimFrameRect =
+      idx === 0
+        ? { nx: 0, ny: 0, nw: w, nh: h, blend: 0 }
+        : findDirtyRectAndBlend(this.prev32, cur32, w, h, scanX0, scanY0, scanX1, scanY1, true, this.lossless);
+
+    const isEmptyDelta = idx > 0 && rect.nw === 1 && rect.nh === 1 && cur32[0] === this.prev32[0];
+    const zeroUnchanged = idx > 0 && rect.blend === 1 && this.lossless;
+    const frameLossless = this.lossless || isEmptyDelta;
+    const rawBuf = packTightRect(rgba, zeroUnchanged ? this.prev32 : null, w, rect.nx, rect.ny, rect.nw, rect.nh, zeroUnchanged || isEmptyDelta);
+
+    updatePrevFrameBuffer(this.prev32, cur32, w, scanX0, scanY0, scanX1, scanY1, useRoi);
+    if (roiHint) {
+      this.prevRoi = { x: roiHint.x, y: roiHint.y, w: roiHint.w, h: roiHint.h };
+    }
+    this.rects.push(rect);
+
+    const pool = this.workerPool;
     if (pool && pool.isUsable()) {
-      await pool.waitForQueueRoom(pool.capacity);
-      const sendBuf: ArrayBuffer =
-        canStealBuffer && rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength && rgba.buffer instanceof ArrayBuffer
-          ? rgba.buffer
-          : rgba.slice().buffer;
+      const maxQueued = rect.nw * rect.nh >= 2_000_000 ? Math.min(pool.capacity, 3) : pool.capacity;
+      await pool.waitForQueueRoom(maxQueued);
       const job = pool
-        .enqueue(
-          { id: idx, isFirst, width: this.width, height: this.height, delayMs: this.delayMs, buf: sendBuf },
-          [sendBuf]
-        )
+        .enqueue({ id: idx, width: rect.nw, height: rect.nh, lossless: frameLossless, quality: this.quality, buf: rawBuf }, [rawBuf])
         .then((res) => {
-          this.chunks[idx] = new Uint8Array(res.buf);
+          this.rawSingleFrames[idx] = new Uint8Array(res.buf);
         })
-        .catch(() => {
-          // If worker errors unexpectedly (e.g. CSP), finish this frame synchronously
-          const lut = this.fallbackLut || new Int16Array(4096);
-          this.chunks[idx] = encodeSingleGifFrame(
-            new Uint8Array(sendBuf.byteLength > 0 ? sendBuf : rgba),
-            this.width,
-            this.height,
-            this.delayMs,
-            isFirst,
-            lut
+        .catch(async (err) => {
+          if (rawBuf.byteLength !== rect.nw * rect.nh * 4) throw err;
+          this.rawSingleFrames[idx] = await encodeSingleWebpFrame(
+            new Uint8Array(rawBuf),
+            rect.nw,
+            rect.nh,
+            frameLossless,
+            this.quality
           );
         });
       this.jobs.push(job);
       return;
     }
 
-    const lut = this.fallbackLut!;
-    this.chunks[idx] = encodeSingleGifFrame(rgba, this.width, this.height, this.delayMs, isFirst, lut);
-    if (idx % 4 === 3) await yieldToMain();
+    while (this.waiters.length >= this.fallbackMaxConcurrency) {
+      await new Promise<void>((resolve) => this.roomWaiters.push(resolve));
+    }
+
+    const job = this.acquireFallbackSlot().then(async () => {
+      try {
+        this.rawSingleFrames[idx] = await encodeSingleWebpFrame(
+          new Uint8Array(rawBuf),
+          rect.nw,
+          rect.nh,
+          frameLossless,
+          this.quality
+        );
+      } finally {
+        this.releaseFallbackSlot();
+      }
+    });
+    this.jobs.push(job);
   }
 
   public async finish(
     onProgress?: (completed: number, total: number) => void
   ): Promise<{ bytes: Uint8Array; dataUrl: string }> {
-    const total = this.jobs.length > 0 ? this.jobs.length : this.chunks.length;
-    if (this.jobs.length > 0) {
-      if (onProgress) {
-        let done = 0;
-        await Promise.all(this.jobs.map((p) => p.then(() => { done++; onProgress(done, total); })));
-      } else {
-        await Promise.all(this.jobs);
-      }
-    } else if (onProgress && total > 0) {
-      onProgress(total, total);
+    const totalFrames = this.jobs.length;
+    if (onProgress) {
+      let doneCount = 0;
+      await Promise.all(
+        this.jobs.map((p) =>
+          p.then(() => {
+            doneCount++;
+            onProgress(doneCount, totalFrames);
+          })
+        )
+      );
+    } else {
+      await Promise.all(this.jobs);
     }
 
-    let totalBytes = 1; // GIF trailer 0x3b
-    for (let i = 0; i < this.chunks.length; i++) {
-      totalBytes += this.chunks[i].byteLength;
+    if (totalFrames === 1) {
+      const single = this.rawSingleFrames[0];
+      return {
+        bytes: single,
+        dataUrl: bytesToMediaUrl(single, 'image/webp'),
+      };
     }
 
-    const bytes = new Uint8Array(totalBytes);
+    const framePayloads: Uint8Array[] = new Array(totalFrames);
+    // Header layout: RIFF(12) + VP8X(18) + ANIM(14) = 44 bytes
+    let totalSize = 12 + 18 + 14;
+    for (let i = 0; i < totalFrames; i++) {
+      const payload = extractWebpBitstreamChunks(this.rawSingleFrames[i]);
+      framePayloads[i] = payload;
+      totalSize += 8 + 16 + payload.byteLength;
+    }
+
+    const out = new Uint8Array(totalSize);
+    const dv = new DataView(out.buffer);
     let off = 0;
-    for (let i = 0; i < this.chunks.length; i++) {
-      const ch = this.chunks[i];
-      bytes.set(ch, off);
-      off += ch.byteLength;
+
+    // RIFF header
+    writeFourCC(out, off, 'RIFF');
+    dv.setUint32(off + 4, totalSize - 8, true);
+    writeFourCC(out, off + 8, 'WEBP');
+    off += 12;
+
+    // VP8X (Flags: 0x10 Alpha | 0x02 Animation = 0x12)
+    writeFourCC(out, off, 'VP8X');
+    dv.setUint32(off + 4, 10, true);
+    out[off + 8] = 0x12;
+    writeUint24LE(out, off + 12, this.width - 1);
+    writeUint24LE(out, off + 15, this.height - 1);
+    off += 18;
+
+    // ANIM (Transparent BGRA [0,0,0,0], infinite loop count 0)
+    writeFourCC(out, off, 'ANIM');
+    dv.setUint32(off + 4, 6, true);
+    off += 14;
+
+    // ANMF chunks
+    for (let i = 0; i < totalFrames; i++) {
+      const r = this.rects[i];
+      const payload = framePayloads[i];
+      const anmfLen = 16 + payload.byteLength;
+      writeFourCC(out, off, 'ANMF');
+      dv.setUint32(off + 4, anmfLen, true);
+      const p = off + 8;
+      writeUint24LE(out, p + 0, r.nx >> 1);
+      writeUint24LE(out, p + 3, r.ny >> 1);
+      writeUint24LE(out, p + 6, r.nw - 1);
+      writeUint24LE(out, p + 9, r.nh - 1);
+      writeUint24LE(out, p + 12, this.delayMs);
+      // Bit 0 (disposal): 0 = Do not dispose; Bit 1 (blending): 0 = OVER alpha-blend, 1 (0x02) = Do NOT blend
+      out[p + 15] = r.blend === 1 ? 0x00 : 0x02;
+      out.set(payload, p + 16);
+      off += 8 + anmfLen;
     }
-    bytes[off] = 0x3b;
 
     return {
-      bytes,
-      dataUrl: bytesToMediaUrl(bytes, 'image/gif'),
+      bytes: out,
+      dataUrl: bytesToMediaUrl(out, 'image/webp'),
     };
   }
 }
 
-export async function encodeGifFrames(
+export async function encodeWebpFrames(
   frames: Uint8Array[],
   width: number,
   height: number,
   delayMs: number,
-  onFrameEncoded?: (index: number, total: number) => void
+  options?: WebpEncodeOptions,
+  onFrameEncoded?: (completed: number, total: number) => void
 ): Promise<{ bytes: Uint8Array; dataUrl: string }> {
-  const stream = new GifStreamEncoder(width, height, delayMs);
+  const stream = new WebpStreamEncoder(width, height, delayMs, options);
   for (let i = 0; i < frames.length; i++) {
-    await stream.pushFrame(frames[i], false);
+    await stream.pushFrame(frames[i]);
   }
   return stream.finish(onFrameEncoded);
 }
@@ -359,8 +611,6 @@ async function compressZlibNative(raw: Uint8Array): Promise<Uint8Array> {
   }
   return out;
 }
-
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 /**
  * Fast 2x2-tapped downsampler for lightweight smooth UI animated previews (e.g. 4096px -> 768px).
@@ -517,13 +767,15 @@ function findDirtyRectAndBlend(
   scanX0: number = 0,
   scanY0: number = 0,
   scanX1: number = w,
-  scanY1: number = h
-): { nx: number; ny: number; nw: number; nh: number; blend: number } {
+  scanY1: number = h,
+  alignEvenXY: boolean = false,
+  allowOverBlend: boolean = true
+): AnimFrameRect {
   let minX = w;
   let minY = h;
   let maxX = -1;
   let maxY = -1;
-  let canOverBlend = IS_LITTLE_ENDIAN;
+  let canOverBlend = allowOverBlend && IS_LITTLE_ENDIAN;
 
   for (let y = scanY0; y < scanY1; y++) {
     const row = y * w;
@@ -549,15 +801,18 @@ function findDirtyRectAndBlend(
 
   if (maxX < 0) {
     const p0 = prev32[0];
-    const zeroOk = IS_LITTLE_ENDIAN && (p0 === 0 || (p0 >>> 24) === 255);
+    const zeroOk = allowOverBlend && IS_LITTLE_ENDIAN && (p0 === 0 || (p0 >>> 24) === 255);
     return { nx: 0, ny: 0, nw: 1, nh: 1, blend: zeroOk ? 1 : 0 };
   }
 
+  const nx = alignEvenXY ? (minX & ~1) : minX;
+  const ny = alignEvenXY ? (minY & ~1) : minY;
+
   // Zeroing unchanged pixels inside the dirty rect with OVER (blend=1) is bit-exact only when prev is 0 or opaque (alpha=255)
   if (canOverBlend) {
-    outer: for (let y = minY; y <= maxY; y++) {
+    outer: for (let y = ny; y <= maxY; y++) {
       const row = y * w;
-      for (let x = minX; x <= maxX; x++) {
+      for (let x = nx; x <= maxX; x++) {
         const p = prev32[row + x];
         if (cur32[row + x] === p && p !== 0 && (p >>> 24) < 255) {
           canOverBlend = false;
@@ -567,7 +822,7 @@ function findDirtyRectAndBlend(
     }
   }
 
-  return { nx: minX, ny: minY, nw: maxX - minX + 1, nh: maxY - minY + 1, blend: canOverBlend ? 1 : 0 };
+  return { nx, ny, nw: maxX - nx + 1, nh: maxY - ny + 1, blend: canOverBlend ? 1 : 0 };
 }
 
 interface ApngWorkerReq {
@@ -701,19 +956,6 @@ function getApngWorkerPool(): WorkerTaskPool<ApngWorkerReq, ApngWorkerRes> | nul
   return cachedApngPool;
 }
 
-interface ApngFrameRect {
-  nx: number;
-  ny: number;
-  nw: number;
-  nh: number;
-  blend: number;
-}
-
-/**
- * Lossless 32-bit RGBA APNG encoder that diffs consecutive frames against an optional
- * ROI hint, filters adaptively on Web Workers (None/Sub/Up/Paeth + lossless OVER blend),
- * and compresses chunks concurrently using per-worker native `CompressionStream('deflate')`.
- */
 export class ApngStreamEncoder {
   private readonly width: number;
   private readonly height: number;
@@ -722,7 +964,7 @@ export class ApngStreamEncoder {
   private readonly fallbackMaxConcurrency = 8;
   private prev32: Uint32Array;
   private prevRoi: PixelRoi | null = null;
-  private rects: ApngFrameRect[] = [];
+  private rects: AnimFrameRect[] = [];
   private compressed: Uint8Array[] = [];
   private jobs: Promise<void>[] = [];
   private activeCount = 0;
@@ -767,36 +1009,9 @@ export class ApngStreamEncoder {
     const w = this.width;
     const h = this.height;
     const cur32 = new Uint32Array(rgba.buffer, rgba.byteOffset, w * h);
+    const { scanX0, scanY0, scanX1, scanY1, useRoi } = computeRoiScanWindow(idx, w, h, roiHint, this.prevRoi);
 
-    let scanX0 = 0;
-    let scanY0 = 0;
-    let scanX1 = w;
-    let scanY1 = h;
-    const useRoi = Boolean(idx > 0 && roiHint && this.prevRoi);
-    if (idx > 0 && roiHint && this.prevRoi) {
-      const aOk = roiHint.w > 0 && roiHint.h > 0;
-      const bOk = this.prevRoi.w > 0 && this.prevRoi.h > 0;
-      if (aOk && bOk) {
-        scanX0 = Math.max(0, Math.min(roiHint.x, this.prevRoi.x));
-        scanY0 = Math.max(0, Math.min(roiHint.y, this.prevRoi.y));
-        scanX1 = Math.min(w, Math.max(roiHint.x + roiHint.w, this.prevRoi.x + this.prevRoi.w));
-        scanY1 = Math.min(h, Math.max(roiHint.y + roiHint.h, this.prevRoi.y + this.prevRoi.h));
-      } else if (aOk) {
-        scanX0 = Math.max(0, roiHint.x);
-        scanY0 = Math.max(0, roiHint.y);
-        scanX1 = Math.min(w, roiHint.x + roiHint.w);
-        scanY1 = Math.min(h, roiHint.y + roiHint.h);
-      } else if (bOk) {
-        scanX0 = Math.max(0, this.prevRoi.x);
-        scanY0 = Math.max(0, this.prevRoi.y);
-        scanX1 = Math.min(w, this.prevRoi.x + this.prevRoi.w);
-        scanY1 = Math.min(h, this.prevRoi.y + this.prevRoi.h);
-      } else {
-        scanX0 = scanY0 = scanX1 = scanY1 = 0;
-      }
-    }
-
-    const rect: ApngFrameRect =
+    const rect: AnimFrameRect =
       idx === 0
         ? { nx: 0, ny: 0, nw: w, nh: h, blend: 0 }
         : findDirtyRectAndBlend(this.prev32, cur32, w, h, scanX0, scanY0, scanX1, scanY1);
@@ -804,18 +1019,7 @@ export class ApngStreamEncoder {
     const zeroUnchanged = idx > 0 && rect.blend === 1;
     const rawBuf = packTightRect(rgba, zeroUnchanged ? this.prev32 : null, w, rect.nx, rect.ny, rect.nw, rect.nh, zeroUnchanged);
 
-    if (useRoi) {
-      const span = scanX1 - scanX0;
-      if (span > 0) {
-        for (let y = scanY0; y < scanY1; y++) {
-          const row = y * w + scanX0;
-          this.prev32.set(cur32.subarray(row, row + span), row);
-        }
-      }
-    } else {
-      this.prev32.set(cur32);
-    }
-
+    updatePrevFrameBuffer(this.prev32, cur32, w, scanX0, scanY0, scanX1, scanY1, useRoi);
     if (roiHint) {
       this.prevRoi = { x: roiHint.x, y: roiHint.y, w: roiHint.w, h: roiHint.h };
     }
