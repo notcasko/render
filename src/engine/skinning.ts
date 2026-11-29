@@ -2,7 +2,12 @@ import { AnimPose, GifCenter, LogCallback, MeshData, PartMeta, Quat, RenderBatch
 import { mat4Mul, trs } from './math';
 import { fullPathOfTransform, DecodedTexture, resolveEntrySubmeshTexture } from './unityBundle';
 
-export function localTrs(tr: any, pose: AnimPose | null, byId: Map<bigint, any>): { pos: Vec3; rot: Quat; scale: Vec3 } {
+export function localTrs(
+  tr: any,
+  pose: AnimPose | null,
+  byId: Map<bigint, any>,
+  relPathCache?: Map<bigint, string>
+): { pos: Vec3; rot: Quat; scale: Vec3 } {
   const lp = tr.data.localPosition || { x: 0, y: 0, z: 0 };
   const lr = tr.data.localRotation || { x: 0, y: 0, z: 0, w: 1 };
   const ls = tr.data.localScale || { x: 1, y: 1, z: 1 };
@@ -13,8 +18,20 @@ export function localTrs(tr: any, pose: AnimPose | null, byId: Map<bigint, any>)
 
   if (!pose) return { pos, rot, scale };
 
-  const p = fullPathOfTransform(tr, byId);
-  const rel = p.includes('/') ? p.slice(p.indexOf('/') + 1) : p;
+  let rel: string;
+  if (relPathCache) {
+    let cached = relPathCache.get(tr.pathId);
+    if (cached === undefined) {
+      const p = fullPathOfTransform(tr, byId);
+      cached = p.includes('/') ? p.slice(p.indexOf('/') + 1) : p;
+      relPathCache.set(tr.pathId, cached);
+    }
+    rel = cached;
+  } else {
+    const p = fullPathOfTransform(tr, byId);
+    rel = p.includes('/') ? p.slice(p.indexOf('/') + 1) : p;
+  }
+
   const over = pose.get(rel);
   if (over) {
     if (over.pos) pos = over.pos;
@@ -28,12 +45,14 @@ export function computeWorldMatrix(
   tr: any,
   cache: Map<bigint, Float64Array>,
   pose: AnimPose | null,
-  byId: Map<bigint, any>
+  byId: Map<bigint, any>,
+  relPathCache?: Map<bigint, string>
 ): Float64Array {
   const key = tr.pathId;
-  if (cache.has(key)) return cache.get(key)!;
+  const cached = cache.get(key);
+  if (cached) return cached;
 
-  const { pos, rot, scale } = localTrs(tr, pose, byId);
+  const { pos, rot, scale } = localTrs(tr, pose, byId, relPathCache);
   const local = trs(pos, rot, scale);
 
   const fatherPid = tr.data?.father?.m_PathID;
@@ -43,7 +62,7 @@ export function computeWorldMatrix(
   if (!parent) {
     world = local;
   } else {
-    const parentWorld = computeWorldMatrix(parent, cache, pose, byId);
+    const parentWorld = computeWorldMatrix(parent, cache, pose, byId, relPathCache);
     world = mat4Mul(parentWorld, local);
   }
   cache.set(key, world);
@@ -218,19 +237,13 @@ export function applyViewTransform(
 ): Float64Array {
   let out = yawRotateVerts(verts, yawDeg);
   if (mirror) {
-    const n = out.length / 3;
-    let minZ = Infinity, maxZ = -Infinity;
-    for (let i = 0; i < n; i++) {
-      const z = out[i * 3 + 2];
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-    }
-    const midZ2 = minZ + maxZ;
+    // Mirror across a fixed Z=0 plane instead of per-frame (minZ + maxZ),
+    // which otherwise shifts every frame horizontally whenever mesh width changes.
     const mirrored = new Float64Array(out.length);
-    for (let i = 0; i < n; i++) {
-      mirrored[i * 3 + 0] = out[i * 3 + 0];
-      mirrored[i * 3 + 1] = out[i * 3 + 1];
-      mirrored[i * 3 + 2] = midZ2 - out[i * 3 + 2];
+    for (let i = 0; i < out.length; i += 3) {
+      mirrored[i + 0] = out[i + 0];
+      mirrored[i + 1] = out[i + 1];
+      mirrored[i + 2] = -out[i + 2];
     }
     out = mirrored;
   }
@@ -447,25 +460,38 @@ export function filterMeshDataByBones(
   };
 }
 
-export function buildFrameBatches(
+export interface PreparedEntryGeometry {
+  meshData: MeshData;
+  boneTransforms: any[];
+  vertCount: number;
+}
+
+export interface PreparedSceneGeometry {
+  entries: PreparedEntryGeometry[];
+  allUvs: Float32Array;
+  batches: RenderBatch[];
+  partMeta: PartMeta[];
+  totalVerts: number;
+  byId: Map<bigint, any>;
+  relPathCache: Map<bigint, string>;
+}
+
+export function prepareSceneGeometry(
   chosenEntries: RenderEntry[],
-  animPose: AnimPose,
   fallbackTex: DecodedTexture,
   decodedTextures: Map<string, DecodedTexture>,
   byId: Map<bigint, any>,
-  yawDeg: number = 0.0,
-  mirror: boolean = false,
   includeBones: string[] = [],
   excludeBones: string[] = [],
   excludedTrianglesByEntry?: Map<number, Set<number>> | null,
   log?: LogCallback,
   skipTwinTextureInheritance: boolean = false
-): { allV: Float64Array; allUvs: Float32Array; batches: RenderBatch[]; partMeta: PartMeta[] } {
-  const worldCache = new Map<bigint, Float64Array>();
-  const allSkinnedList: Float64Array[] = [];
+): PreparedSceneGeometry {
+  const preparedEntries: PreparedEntryGeometry[] = [];
   const allUvsList: Float32Array[] = [];
   const batches: RenderBatch[] = [];
   const partMeta: PartMeta[] = [];
+  const relPathCache = new Map<bigint, string>();
   let offset = 0;
 
   for (const entry of chosenEntries) {
@@ -479,13 +505,14 @@ export function buildFrameBatches(
     if (meshData.verts.length === 0 || meshData.tris.length === 0) continue;
 
     const bones: any[] = smr.data.bones || [];
-    const worldMats = bones.map((b: any) => {
-      const boneTr = byId.get(b.m_PathID);
-      return boneTr ? computeWorldMatrix(boneTr, worldCache, animPose, byId) : new Float64Array(16);
-    });
+    const boneTransforms = bones.map((b: any) => byId.get(b.m_PathID) || null);
+    const vCount = meshData.verts.length / 3;
 
-    const skinned = skinMesh(meshData, worldMats, meshData.bindPoses);
-    allSkinnedList.push(skinned);
+    preparedEntries.push({
+      meshData,
+      boneTransforms,
+      vertCount: vCount,
+    });
     allUvsList.push(meshData.uvs);
 
     const subLists = meshData.submeshTris && meshData.submeshTris.length > 0
@@ -497,7 +524,6 @@ export function buildFrameBatches(
       if (subTris.length === 0) continue;
       const reindexedTris: Tri[] = subTris.map(([a, b, c]) => [a + offset, b + offset, c + offset]);
 
-      // Check material texture (own material, inherited twin texture, or fallback)
       const resolved = resolveEntrySubmeshTexture(
         entry,
         subIdx,
@@ -516,7 +542,6 @@ export function buildFrameBatches(
       });
     }
 
-    const vCount = skinned.length / 3;
     partMeta.push({
       base: entry.base,
       meshName: entry.meshName,
@@ -527,21 +552,10 @@ export function buildFrameBatches(
     offset += vCount;
   }
 
-  if (allSkinnedList.length === 0) {
+  if (preparedEntries.length === 0) {
     throw new Error('No meshes rendered (all entries filtered out)');
   }
 
-  // Concatenate all vertices
-  let totalVerts = 0;
-  for (const s of allSkinnedList) totalVerts += s.length;
-  const mergedV = new Float64Array(totalVerts);
-  let vPtr = 0;
-  for (const s of allSkinnedList) {
-    mergedV.set(s, vPtr);
-    vPtr += s.length;
-  }
-
-  // Concatenate all UVs
   let totalUvs = 0;
   for (const u of allUvsList) totalUvs += u.length;
   const allUvs = new Float32Array(totalUvs);
@@ -551,11 +565,70 @@ export function buildFrameBatches(
     uPtr += u.length;
   }
 
-  const allV = applyViewTransform(mergedV, yawDeg, mirror);
   log?.(
     'Skinning',
-    `Batches prepared: ${batches.length} submesh batches, ${allV.length / 3} total skinned vertices, ${batches.reduce((acc, b) => acc + b.tris.length, 0)} triangles`
+    `Batches prepared: ${batches.length} submesh batches, ${offset} total vertices, ${batches.reduce((acc, b) => acc + b.tris.length, 0)} triangles`
   );
 
-  return { allV, allUvs, batches, partMeta };
+  return {
+    entries: preparedEntries,
+    allUvs,
+    batches,
+    partMeta,
+    totalVerts: offset,
+    byId,
+    relPathCache,
+  };
+}
+
+export function skinPreparedGeometry(
+  scene: PreparedSceneGeometry,
+  animPose: AnimPose,
+  yawDeg: number = 0.0,
+  mirror: boolean = false
+): Float64Array {
+  const worldCache = new Map<bigint, Float64Array>();
+  const mergedV = new Float64Array(scene.totalVerts * 3);
+  let vPtr = 0;
+
+  for (let i = 0; i < scene.entries.length; i++) {
+    const pe = scene.entries[i];
+    const worldMats = pe.boneTransforms.map((boneTr) =>
+      boneTr ? computeWorldMatrix(boneTr, worldCache, animPose, scene.byId, scene.relPathCache) : new Float64Array(16)
+    );
+    const skinned = skinMesh(pe.meshData, worldMats, pe.meshData.bindPoses);
+    mergedV.set(skinned, vPtr);
+    vPtr += skinned.length;
+  }
+
+  return applyViewTransform(mergedV, yawDeg, mirror);
+}
+
+export function buildFrameBatches(
+  chosenEntries: RenderEntry[],
+  animPose: AnimPose,
+  fallbackTex: DecodedTexture,
+  decodedTextures: Map<string, DecodedTexture>,
+  byId: Map<bigint, any>,
+  yawDeg: number = 0.0,
+  mirror: boolean = false,
+  includeBones: string[] = [],
+  excludeBones: string[] = [],
+  excludedTrianglesByEntry?: Map<number, Set<number>> | null,
+  log?: LogCallback,
+  skipTwinTextureInheritance: boolean = false
+): { allV: Float64Array; allUvs: Float32Array; batches: RenderBatch[]; partMeta: PartMeta[] } {
+  const scene = prepareSceneGeometry(
+    chosenEntries,
+    fallbackTex,
+    decodedTextures,
+    byId,
+    includeBones,
+    excludeBones,
+    excludedTrianglesByEntry,
+    log,
+    skipTwinTextureInheritance
+  );
+  const allV = skinPreparedGeometry(scene, animPose, yawDeg, mirror);
+  return { allV, allUvs: scene.allUvs, batches: scene.batches, partMeta: scene.partMeta };
 }

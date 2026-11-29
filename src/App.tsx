@@ -30,6 +30,8 @@ export const App: React.FC = () => {
   const [gifEndFrame, setGifEndFrame] = useState<number>(0);
   const [animFormat, setAnimFormat] = useState<'apng' | 'gif'>('apng');
   const [isGifResult, setIsGifResult] = useState<boolean>(false);
+  const [isSequenceResult, setIsSequenceResult] = useState<boolean>(false);
+  const [sequenceFrameCount, setSequenceFrameCount] = useState<number>(0);
 
   // Settings with hardcoded padFrac: 0.05 (Requirement #1) and yawDeg: 0 (Requirement #7)
   const [settings, setSettings] = useState<RenderSettings>({
@@ -294,6 +296,7 @@ export const App: React.FC = () => {
 
     const activeSelection = overrideSelection || selection;
     setIsRendering(true);
+    setIsSequenceResult(false);
     setProgressPercent(5);
     setStageName(isFastPreviewOnly ? 'Rendering 256px Fast Preview' : 'Rendering Image');
 
@@ -411,6 +414,72 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleRenderSequence = async () => {
+    if (!hasBundle || isRendering) return;
+    setIsRendering(true);
+    setIsSequenceResult(true);
+    setProgressPercent(0);
+    setStageName('Initializing Choreographed NP Sequence...');
+
+    try {
+      const result = await pipelineRef.current.renderSequence(
+        {
+          ...settings,
+          animFormat,
+        },
+        (pct, stage) => {
+          setProgressPercent(pct);
+          setStageName(stage);
+        },
+        addLog,
+        (previewCanvas) => {
+          const previewUrl = previewCanvas.toDataURL('image/png');
+          setFastPreviewDataUrl(previewUrl);
+        },
+        trimTransparent
+      );
+
+      setRenderTimeMs(result.renderTimeMs);
+      setFinalImageDataUrl(result.dataUrl);
+      setRenderedDims({ width: result.width, height: result.height });
+      setIsGifResult(result.animFormat === 'gif');
+      setSequenceFrameCount(result.frameCount || 96);
+
+      const histId = `hist-seq-${Date.now()}`;
+      const item: RenderHistoryItem = {
+        id: histId,
+        timestamp: new Date().toLocaleTimeString(),
+        npId,
+        clip: 'NP Sequence (All Acts)',
+        width: result.width,
+        height: result.height,
+        dataUrl: result.dataUrl,
+        isFastPreview: false,
+        renderTimeMs: result.renderTimeMs,
+        isGif: result.animFormat === 'gif',
+        isAnimated: true,
+        animFormat: result.animFormat,
+        frameCount: result.frameCount,
+      };
+      setRenderHistory((prev) => [item, ...prev]);
+
+      addLog(
+        'Preview',
+        `Choreographed NP Sequence rendered: ${result.frameCount} frames (${result.animFormat.toUpperCase()}) in ${(result.renderTimeMs / 1000).toFixed(2)}s`,
+        undefined,
+        'success',
+        histId,
+        result.dataUrl
+      );
+    } catch (err: any) {
+      addLog('Error', `Sequence render failed: ${err.message}`, undefined, 'error');
+    } finally {
+      setIsRendering(false);
+      setProgressPercent(0);
+      setStageName('');
+    }
+  };
+
   const handleSelectHistoryItem = (item: RenderHistoryItem) => {
     setFinalImageDataUrl(item.dataUrl);
     setRenderedDims({ width: item.width, height: item.height });
@@ -443,13 +512,17 @@ export const App: React.FC = () => {
     if (!finalImageDataUrl) return;
     const a = document.createElement('a');
     a.href = finalImageDataUrl;
-    const isAnimated = currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame;
+    const isAnimated = (currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame) || isSequenceResult;
     if (selectedImageName) {
       a.download = `fgo_${npId || 'bundle'}_tex_${selectedImageName}.png`;
     } else if (isGifResult) {
-      a.download = `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.gif`;
+      a.download = isSequenceResult
+        ? `fgo_${npId || 'bundle'}_np_sequence.gif`
+        : `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.gif`;
     } else if (isAnimated) {
-      a.download = `fgo_${npId}_${selectedClip}_apng_f${gifStartFrame}-${gifEndFrame}.png`;
+      a.download = isSequenceResult
+        ? `fgo_${npId || 'bundle'}_np_sequence.png`
+        : `fgo_${npId}_${selectedClip}_apng_f${gifStartFrame}-${gifEndFrame}.png`;
     } else {
       a.download = `fgo_${npId}_${selectedClip}_${settings.width}x${settings.height}.png`;
     }
@@ -486,14 +559,15 @@ export const App: React.FC = () => {
         selectedImageName={selectedImageName}
         onSelectBundleImage={handleSelectBundleImage}
         isGif={isGifResult}
-        isGifRange={Boolean(currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame)}
-        frameCount={gifEndFrame - gifStartFrame + 1}
+        isGifRange={Boolean((currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame) || isSequenceResult)}
+        frameCount={isSequenceResult ? (sequenceFrameCount || 96) : (gifEndFrame - gifStartFrame + 1)}
         animFormat={animFormat}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
         onDownloadAndLoad={handleDownloadAndLoad}
         onLoadLocalFile={handleLoadLocalFile}
         onRender={handleRender}
+        onRenderSequence={handleRenderSequence}
         onSavePng={handleSavePng}
       />
 

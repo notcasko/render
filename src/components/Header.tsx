@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Download, Upload, Play, Image as ImageIcon, Save, RefreshCw, PanelLeft } from 'lucide-react';
+import { Download, Upload, Play, Image as ImageIcon, Save, RefreshCw, PanelLeft, Film } from 'lucide-react';
 import { DecodedTexture } from '../engine/unityBundle';
 
 interface HeaderProps {
@@ -23,6 +23,7 @@ interface HeaderProps {
   onDownloadAndLoad: () => void;
   onLoadLocalFile: (file: File) => void;
   onRender: (isFastPreviewOnly?: boolean) => void;
+  onRenderSequence?: () => void;
   onSavePng: () => void;
 }
 
@@ -47,6 +48,7 @@ export const Header: React.FC<HeaderProps> = ({
   onDownloadAndLoad,
   onLoadLocalFile,
   onRender,
+  onRenderSequence,
   onSavePng,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -167,6 +169,17 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right: Actions */}
       <div className="flex items-center gap-2">
+        {/* Render Whole NP Sequence button
+        <button
+          onClick={onRenderSequence}
+          disabled={!hasBundle || isLoading || isRendering}
+          className="flex items-center gap-1.5 px-3 py-1 rounded bg-gradient-to-r from-amber-600 via-rose-600 to-purple-600 hover:from-amber-500 hover:via-rose-500 hover:to-purple-500 text-white text-xs font-semibold transition-all disabled:opacity-40 shadow-sm"
+          title="Render the entire choreographed NP sequence (intro flash, fox spirit mount, camera zoom into face, tentacles assault VFX)"
+        >
+          <Film className="w-3.5 h-3.5" />
+          <span>Render Full NP</span>
+        </button> */}
+
         <button
           onClick={() => onRender(true)}
           disabled={!hasBundle || isLoading || isRendering}

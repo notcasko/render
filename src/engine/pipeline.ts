@@ -1,36 +1,25 @@
 import {
-  AnimPose,
   ClipInfo,
   LogCallback,
   PreviewCallback,
   ProgressCallback,
-  RenderBatch,
   RenderEntry,
   RenderSettings,
   SelectionOptions,
+  TextureFilter,
   Vec3,
   ViewBox,
 } from './types';
 import { parseUnityBundle, PreparedBundleData, DecodedTexture, decodedTextureToDataUrl, crc32, fullPathOfTransform } from './unityBundle';
 import { enrichPreparedBundleMetadata } from './bundleAnalysis';
-import { buildAnimPose, getClipInfo } from './animation';
-import { buildFrameBatches, recenterGeometry, applyAnchor } from './skinning';
+import { getClipInfo, prepareClipSampler, samplePreparedPose } from './animation';
+import { applyAnchor, prepareSceneGeometry, recenterGeometry, skinPreparedGeometry } from './skinning';
 import { project, refineViewBoxFromPixelBbox, alphaBbox, largestComponentBbox, viewBoxForVerts } from './projection';
-import { drawBatchesSoftware, downsampleImage, trimTransparent, trimFramesUnion, yieldToMain } from './rasterizer';
+import { flattenRenderBatches, trimTransparent, trimFramesUnion, yieldToMain } from './rasterizer';
+import { getGlRasterizer, PixelRoi, rasterizeFrameFast } from './glRasterizer';
+import { ApngStreamEncoder, encodeApngFrames, encodeGifFrames, GifStreamEncoder, supportsNativeDeflate } from './animEncoder';
 import { extractTextureIslands, getExcludedTrianglesForEntry, TextureIsland } from './textureIslands';
-import { GIFEncoder, quantize, applyPalette } from 'gifenc';
-import UPNG from 'upng-js';
-
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const len = bytes.byteLength;
-  const chunkSize = 8192;
-  for (let i = 0; i < len; i += chunkSize) {
-    const chunk = bytes.subarray(i, Math.min(i + chunkSize, len));
-    binary += String.fromCharCode.apply(null, chunk as any);
-  }
-  return btoa(binary);
-}
+import { renderChoreographedSequence, SequenceResult } from './sequence';
 
 export class RenderPipeline {
   private preparedBundle: PreparedBundleData | null = null;
@@ -369,21 +358,23 @@ export class RenderPipeline {
       await emitLog('Discovery', `Undress filter active: excluding ${selection.excludedIslands.length} texture part(s)`);
     }
 
-    const buildPoseBatches = (pose: AnimPose, emitLogs: boolean = true) =>
-      buildFrameBatches(
-        chosenEntries,
-        pose,
-        targetTex!,
-        this.preparedBundle!.decodedTextures,
-        this.preparedBundle!.assetsByPid,
-        0.0,
-        settings.mirror,
-        selection.includeBones,
-        selection.excludeBones,
-        excludedTrianglesByEntry,
-        emitLogs ? log : undefined,
-        skipTwinTextureInheritance
-      );
+    const clipSampler = prepareClipSampler(clip, this.preparedBundle.pathMap, log);
+    const sceneGeom = prepareSceneGeometry(
+      chosenEntries,
+      targetTex,
+      this.preparedBundle.decodedTextures,
+      this.preparedBundle.assetsByPid,
+      selection.includeBones,
+      selection.excludeBones,
+      excludedTrianglesByEntry,
+      log,
+      skipTwinTextureInheritance
+    );
+    const allUvs = sceneGeom.allUvs;
+    const flatBatches = flattenRenderBatches(sceneGeom.batches);
+    const glRasterizer = getGlRasterizer();
+    const hasGpu = Boolean(glRasterizer);
+    const backendLabel = glRasterizer ? `WebGL2 GPU ${glRasterizer.getPrecisionLabel()}` : 'CPU';
 
     // Hardcoded padding fraction at 0.05 (Requirement #1)
     const padFrac = 0.05;
@@ -394,75 +385,67 @@ export class RenderPipeline {
       const endFrame = settings.gifEndFrame!;
       const totalFrames = endFrame - startFrame + 1;
       const formatLabel = animFormat === 'gif' ? 'GIF (8-bit palette)' : 'APNG (32-bit Lossless Truecolor)';
-      await emitLog('Animation', `Starting animation render (${formatLabel}): ${totalFrames} frames (frame ${startFrame} to ${endFrame}) at ${settings.width}x${settings.height}...`);
+      await emitLog(
+        'Animation',
+        `Starting animation render (${formatLabel}, backend=${backendLabel}): ${totalFrames} frames (frame ${startFrame} to ${endFrame}) at ${settings.width}x${settings.height}...`
+      );
 
-      // Sample start frame to lock anchor across all animation frames
-      const poseStart = buildAnimPose(clip, this.preparedBundle.pathMap, startFrame, null);
-      const { allV: v0, allUvs: u0, batches: b0, partMeta: m0 } = buildPoseBatches(poseStart, true);
+      // A. Compute pose, skinned vertices, anchor, and union camera box in a single pass
+      const tAnimStart = performance.now();
+      await emitProgress(10, 'Sampling animation & locking camera framing');
+      const pose0 = samplePreparedPose(clipSampler, startFrame, null);
+      const rawV0 = skinPreparedGeometry(sceneGeom, pose0, 0.0, settings.mirror);
       const lockedAnchor: Vec3 = (settings.gifCenter && settings.gifCenter !== 'none')
-        ? recenterGeometry(v0, m0, settings.gifCenter).anchor
+        ? recenterGeometry(rawV0, sceneGeom.partMeta, settings.gifCenter).anchor
         : [0, 0, 0];
 
-      // A. Lock camera framing across entire animation
-      await emitProgress(10, 'Locking camera framing across animation');
+      const anchoredFramesV: Float64Array[] = new Array(totalFrames);
       let unionBox: ViewBox | null = null;
-      for (let f = startFrame; f <= endFrame; f++) {
-        if (f % 5 === 0) {
-          await yieldToMain();
-        }
-        let allV: Float64Array;
-        if (f === startFrame) {
-          allV = v0;
-        } else {
-          const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const batches = buildPoseBatches(pose, true);
-          allV = batches.allV;
-        }
-        const cameraV = applyAnchor(allV, lockedAnchor);
-        const box = viewBoxForVerts(cameraV, settings.viewAxes);
+      let lastSkinYield = performance.now();
+
+      for (let i = 0; i < totalFrames; i++) {
+        const rawV = i === 0
+          ? rawV0
+          : skinPreparedGeometry(sceneGeom, samplePreparedPose(clipSampler, startFrame + i, null), 0.0, settings.mirror);
+        const anchoredV = applyAnchor(rawV, lockedAnchor);
+        anchoredFramesV[i] = anchoredV;
+
+        const box = viewBoxForVerts(anchoredV, settings.viewAxes);
         if (box) {
           if (!unionBox) {
             unionBox = [...box];
           } else {
-            unionBox[0] = Math.min(unionBox[0], box[0]);
-            unionBox[1] = Math.max(unionBox[1], box[1]);
-            unionBox[2] = Math.min(unionBox[2], box[2]);
-            unionBox[3] = Math.max(unionBox[3], box[3]);
+            if (box[0] < unionBox[0]) unionBox[0] = box[0];
+            if (box[1] > unionBox[1]) unionBox[1] = box[1];
+            if (box[2] < unionBox[2]) unionBox[2] = box[2];
+            if (box[3] > unionBox[3]) unionBox[3] = box[3];
           }
         }
+        const now = performance.now();
+        if (now - lastSkinYield >= 120) {
+          await yieldToMain();
+          lastSkinYield = performance.now();
+        }
       }
+      const skinMs = performance.now() - tAnimStart;
 
+      const tCamStart = performance.now();
       const lockedCameraBox: ViewBox = unionBox || [-1, 1, -1, 1];
-      const roughSize = 512;
+      const roughSize = hasGpu ? 512 : 384;
       const roughPad = Math.round(roughSize * padFrac);
 
       // Pass 2: Refine view box by sampling key frames to capture full animation bounds
-      const sampleStep = Math.max(1, Math.floor(totalFrames / 12));
-      const sampleFrames = new Set<number>();
-      for (let f = startFrame; f <= endFrame; f += sampleStep) {
-        sampleFrames.add(f);
+      const maxRoughSamples = hasGpu ? 24 : 8;
+      const sampleStep = Math.max(1, Math.floor((totalFrames - 1) / Math.max(1, maxRoughSamples - 1)));
+      const sampleIndices = new Set<number>();
+      for (let i = 0; i < totalFrames; i += sampleStep) {
+        sampleIndices.add(i);
       }
-      sampleFrames.add(endFrame);
+      sampleIndices.add(totalFrames - 1);
 
       let unionRoughBbox: [number, number, number, number] | null = null;
-      for (const f of sampleFrames) {
-        let frameV: Float64Array;
-        let frameUvs: Float32Array;
-        let frameBatches: RenderBatch[];
-
-        if (f === startFrame) {
-          frameV = v0;
-          frameUvs = u0;
-          frameBatches = b0;
-        } else {
-          const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const res = buildPoseBatches(pose, true);
-          frameV = res.allV;
-          frameUvs = res.allUvs;
-          frameBatches = res.batches;
-        }
-
-        const rv = applyAnchor(frameV, lockedAnchor);
+      for (const idx of sampleIndices) {
+        const rv = anchoredFramesV[idx];
         const { verts2d: rV2d, depths: rDepths } = project(
           rv,
           roughSize,
@@ -472,11 +455,13 @@ export class RenderPipeline {
           settings.viewAxes,
           Boolean(settings.invertDepth)
         );
-        const roughRgba = await drawBatchesSoftware(
+        const roughRgba = await rasterizeFrameFast(
           rV2d,
-          frameUvs,
-          frameBatches,
+          allUvs,
+          flatBatches,
           rDepths,
+          roughSize,
+          roughSize,
           roughSize,
           roughSize,
           settings.alphaCutoff,
@@ -490,10 +475,10 @@ export class RenderPipeline {
           if (!unionRoughBbox) {
             unionRoughBbox = [...frameBbox];
           } else {
-            unionRoughBbox[0] = Math.min(unionRoughBbox[0], frameBbox[0]);
-            unionRoughBbox[1] = Math.min(unionRoughBbox[1], frameBbox[1]);
-            unionRoughBbox[2] = Math.max(unionRoughBbox[2], frameBbox[2]);
-            unionRoughBbox[3] = Math.max(unionRoughBbox[3], frameBbox[3]);
+            if (frameBbox[0] < unionRoughBbox[0]) unionRoughBbox[0] = frameBbox[0];
+            if (frameBbox[1] < unionRoughBbox[1]) unionRoughBbox[1] = frameBbox[1];
+            if (frameBbox[2] > unionRoughBbox[2]) unionRoughBbox[2] = frameBbox[2];
+            if (frameBbox[3] > unionRoughBbox[3]) unionRoughBbox[3] = frameBbox[3];
           }
         }
       }
@@ -502,15 +487,27 @@ export class RenderPipeline {
       if (unionRoughBbox) {
         refinedBox = refineViewBoxFromPixelBbox(lockedCameraBox, unionRoughBbox, roughSize, roughSize, roughPad, log);
       }
+      const camMs = performance.now() - tCamStart;
 
       // Fast preview on start frame with refined camera
       if (onPreview) {
         try {
           const previewSize = 256;
           const previewPad = Math.round(previewSize * padFrac);
-          const rv0 = applyAnchor(v0, lockedAnchor);
-          const { verts2d: pV2d, depths: pDepths } = project(rv0, previewSize, previewSize, previewPad, refinedBox, settings.viewAxes, Boolean(settings.invertDepth));
-          const previewRgba = await drawBatchesSoftware(pV2d, u0, b0, pDepths, previewSize, previewSize, settings.alphaCutoff, 'nearest');
+          const { verts2d: pV2d, depths: pDepths } = project(
+            anchoredFramesV[0],
+            previewSize,
+            previewSize,
+            previewPad,
+            refinedBox,
+            settings.viewAxes,
+            Boolean(settings.invertDepth)
+          );
+          const previewRgba = await rasterizeFrameFast(
+            pV2d, allUvs, flatBatches, pDepths,
+            previewSize, previewSize, previewSize, previewSize,
+            settings.alphaCutoff, 'nearest'
+          );
           const previewCanvas = document.createElement('canvas');
           previewCanvas.width = previewSize;
           previewCanvas.height = previewSize;
@@ -525,7 +522,8 @@ export class RenderPipeline {
         } catch {}
       }
 
-      // B. Render all frames
+      // B. Render all frames (streaming APNG or GIF compression concurrently via Web Workers)
+      const tRastStart = performance.now();
       const MAX_WORK_SIZE = 4096;
       const targetW = settings.width;
       const targetH = settings.height;
@@ -537,44 +535,86 @@ export class RenderPipeline {
       }
       const padPx = Math.round(Math.min(workW, workH) * padFrac);
 
-      const allFramesRgba: Uint8Array[] = [];
+      const fps = clipInfo.sampleRate || 30.0;
+      const delayMs = Math.max(10, Math.round(1000 / fps));
+      const useStreamApng = animFormat === 'apng' && !trimTransparentOption && supportsNativeDeflate();
+      const useStreamGif = animFormat === 'gif' && !trimTransparentOption;
+      const apngStream = useStreamApng ? new ApngStreamEncoder(targetW, targetH, delayMs) : null;
+      const gifStream = useStreamGif ? new GifStreamEncoder(targetW, targetH, delayMs) : null;
+      // Reuse a single target RGBA buffer when APNG consumes synchronously to eliminate GBs of GC churn
+      const reusableRgba = apngStream ? new Uint8Array(targetW * targetH * 4) : undefined;
+      const frameRoi: PixelRoi = { x: 0, y: 0, w: targetW, h: targetH };
+      let firstFrameRgba: Uint8Array | null = null;
+      const allFramesRgba: Uint8Array[] = (apngStream || gifStream) ? [] : new Array(totalFrames);
 
-      for (let f = startFrame; f <= endFrame; f++) {
-        const frameIdx = f - startFrame;
-        const pct = Math.round(20 + (frameIdx / totalFrames) * 70);
-        await emitProgress(pct, `Rendering animation frame ${f} (${frameIdx + 1}/${totalFrames})`);
+      let lastUiUpdate = performance.now();
+      let gpuMs = 0;
+      let pushMs = 0;
+      let uiMs = 0;
 
-        let allV: Float64Array;
-        let allUvs: Float32Array;
-        let batches: RenderBatch[];
-
-        if (f === startFrame) {
-          allV = v0;
-          allUvs = u0;
-          batches = b0;
-        } else {
-          const pose = buildAnimPose(clip, this.preparedBundle.pathMap, f, null);
-          const res = buildPoseBatches(pose, true);
-          allV = res.allV;
-          allUvs = res.allUvs;
-          batches = res.batches;
+      for (let i = 0; i < totalFrames; i++) {
+        const f = startFrame + i;
+        const pct = Math.round(20 + (i / totalFrames) * 70);
+        const now = performance.now();
+        if (!hasGpu) {
+          const tUi0 = performance.now();
+          await emitProgress(pct, `Rendering animation frame ${f} (${i + 1}/${totalFrames})`);
+          uiMs += performance.now() - tUi0;
+        } else if (now - lastUiUpdate >= 200) {
+          const tUi0 = performance.now();
+          onProgress?.(pct, `Rendering frame ${f} (${i + 1}/${totalFrames})`);
+          await yieldToMain();
+          const tNow = performance.now();
+          uiMs += tNow - tUi0;
+          lastUiUpdate = tNow;
         }
-        const renderV = applyAnchor(allV, lockedAnchor);
-        const { verts2d, depths } = project(renderV, workW, workH, padPx, refinedBox, settings.viewAxes, Boolean(settings.invertDepth));
-        const highRes = await drawBatchesSoftware(verts2d, allUvs, batches, depths, workW, workH, settings.alphaCutoff, settings.textureFilter);
-        const frameRgba = (workW !== settings.width || workH !== settings.height)
-          ? await downsampleImage(highRes, workW, workH, settings.width, settings.height)
-          : highRes;
-        allFramesRgba.push(frameRgba);
-        await yieldToMain();
+
+        const { verts2d, depths } = project(
+          anchoredFramesV[i],
+          workW,
+          workH,
+          padPx,
+          refinedBox,
+          settings.viewAxes,
+          Boolean(settings.invertDepth)
+        );
+        const tGpu0 = performance.now();
+        const frameRgba = await rasterizeFrameFast(
+          verts2d,
+          allUvs,
+          flatBatches,
+          depths,
+          workW,
+          workH,
+          targetW,
+          targetH,
+          settings.alphaCutoff,
+          settings.textureFilter,
+          undefined,
+          reusableRgba,
+          frameRoi
+        );
+        const tPush0 = performance.now();
+        gpuMs += tPush0 - tGpu0;
+        if (apngStream) {
+          if (i === 0) firstFrameRgba = frameRgba.slice();
+          await apngStream.pushFrame(frameRgba, frameRoi);
+        } else if (gifStream) {
+          if (i === 0) firstFrameRgba = frameRgba.slice();
+          await gifStream.pushFrame(frameRgba, true);
+        } else {
+          allFramesRgba[i] = frameRgba;
+        }
+        pushMs += performance.now() - tPush0;
       }
+      const rastMs = performance.now() - tRastStart;
 
       // Optional union trim across all frames
       let finalFrames = allFramesRgba;
       let outWidth = settings.width;
       let outHeight = settings.height;
 
-      if (trimTransparentOption) {
+      if (!apngStream && !gifStream && trimTransparentOption) {
         const trimmed = trimFramesUnion(allFramesRgba, settings.width, settings.height);
         finalFrames = trimmed.trimmedFrames;
         outWidth = trimmed.width;
@@ -588,58 +628,53 @@ export class RenderPipeline {
       }
 
       // C. Encode animation (APNG or GIF)
-      const fps = clipInfo.sampleRate || 30.0;
-      const delayMs = Math.max(10, Math.round(1000 / fps));
+      const tEncStart = performance.now();
       let animDataUrl = '';
       let fileByteLength = 0;
-
-      if (animFormat === 'gif') {
-        await emitProgress(92, 'Quantizing palette & encoding GIF');
-        const gif = GIFEncoder();
-        for (let i = 0; i < finalFrames.length; i++) {
-          const frameRgba = finalFrames[i];
-          const palette = quantize(frameRgba, 256, { format: 'rgba4444', oneBitAlpha: true });
-          const index = applyPalette(frameRgba, palette, 'rgba4444');
-          gif.writeFrame(index, outWidth, outHeight, {
-            palette,
-            delay: delayMs,
-            transparent: true,
-            transparentIndex: palette.length - 1,
-          });
-          if (i % 5 === 0) await yieldToMain();
+      let lastFinishUi = performance.now();
+      const emitFinishProgress = (verb: string) => (done: number, total: number) => {
+        const now = performance.now();
+        if (done === total || now - lastFinishUi >= 100) {
+          lastFinishUi = now;
+          onProgress?.(92 + Math.round((done / total) * 7), `${verb} (${done}/${total})`);
         }
-        gif.finish();
-        const gifBytes = gif.bytes();
-        fileByteLength = gifBytes.length;
-        animDataUrl = `data:image/gif;base64,${uint8ArrayToBase64(gifBytes)}`;
+      };
+
+      if (apngStream) {
+        await emitProgress(92, 'Finishing 32-bit Lossless APNG stream');
+        const encoded = await apngStream.finish(emitFinishProgress('Finalizing APNG'));
+        fileByteLength = encoded.bytes.byteLength;
+        animDataUrl = encoded.dataUrl;
+      } else if (gifStream) {
+        await emitProgress(92, 'Finalizing GIF stream');
+        const encoded = await gifStream.finish(emitFinishProgress('Finalizing GIF'));
+        fileByteLength = encoded.bytes.byteLength;
+        animDataUrl = encoded.dataUrl;
+      } else if (animFormat === 'gif') {
+        await emitProgress(92, 'Quantizing RGB444 palette & encoding GIF');
+        const encoded = await encodeGifFrames(finalFrames, outWidth, outHeight, delayMs);
+        fileByteLength = encoded.bytes.byteLength;
+        animDataUrl = encoded.dataUrl;
       } else {
         await emitProgress(92, 'Encoding 32-bit Lossless Animated PNG (APNG)');
         await yieldToMain();
-
-        const bufs: ArrayBuffer[] = finalFrames.map((f) => {
-          const copy = new Uint8Array(f.byteLength);
-          copy.set(f);
-          return copy.buffer;
-        });
-
-        const delays = new Array(finalFrames.length).fill(delayMs);
-        const apngBuffer = UPNG.encode(bufs, outWidth, outHeight, 0, delays);
-        const apngBytes = new Uint8Array(apngBuffer);
-        fileByteLength = apngBytes.length;
-        animDataUrl = `data:image/png;base64,${uint8ArrayToBase64(apngBytes)}`;
+        const encoded = await encodeApngFrames(finalFrames, outWidth, outHeight, delayMs);
+        fileByteLength = encoded.bytes.byteLength;
+        animDataUrl = encoded.dataUrl;
       }
+      const encMs = performance.now() - tEncStart;
 
       const renderTimeMs = performance.now() - startTime;
       await emitProgress(100, `${animFormat.toUpperCase()} render complete`);
       await emitLog(
         'Done',
-        `${animFormat.toUpperCase()} export finished in ${(renderTimeMs / 1000).toFixed(2)}s (${totalFrames} frames, ${(fileByteLength / 1024).toFixed(1)} KB ${animFormat === 'apng' ? 'lossless truecolor' : 'palette'} ready)`,
+        `${animFormat.toUpperCase()} export finished in ${(renderTimeMs / 1000).toFixed(2)}s (${totalFrames} frames, ${(fileByteLength / 1024).toFixed(1)} KB ${animFormat === 'apng' ? 'lossless truecolor' : 'palette'} ready) [skin=${(skinMs / 1000).toFixed(2)}s, cam=${(camMs / 1000).toFixed(2)}s, rast=${(rastMs / 1000).toFixed(2)}s (gpu=${(gpuMs / 1000).toFixed(2)}s, q=${(pushMs / 1000).toFixed(2)}s, ui=${(uiMs / 1000).toFixed(2)}s), enc=${(encMs / 1000).toFixed(2)}s]`,
         undefined,
         'success'
       );
 
       return {
-        rgba: finalFrames[0] || new Uint8Array(outWidth * outHeight * 4),
+        rgba: firstFrameRgba || finalFrames[0] || new Uint8Array(outWidth * outHeight * 4),
         width: outWidth,
         height: outHeight,
         renderTimeMs,
@@ -656,16 +691,19 @@ export class RenderPipeline {
       ? settings.gifStartFrame
       : (settings.targetFrame ?? 0);
 
-    await emitLog('Discovery', `Starting still frame render: frame ${targetFrameToRender} at ${settings.width}x${settings.height} (${settings.supersample}x SS, filter=${settings.textureFilter}, alphaCutoff=${settings.alphaCutoff})`);
+    await emitLog(
+      'Discovery',
+      `Starting still frame render (${backendLabel}): frame ${targetFrameToRender} at ${settings.width}x${settings.height} (${settings.supersample}x SS, filter=${settings.textureFilter}, alphaCutoff=${settings.alphaCutoff})`
+    );
 
     // 4. Sample animation pose
     await emitProgress(10, 'Sampling animation pose');
-    const animPose = buildAnimPose(clip, this.preparedBundle.pathMap, targetFrameToRender, settings.targetTime, log);
+    const animPose = samplePreparedPose(clipSampler, targetFrameToRender, settings.targetTime, log);
     await yieldToMain();
 
-    // 5. Build geometry batches & skinning (yaw fixed at 0.0)
+    // 5. Skin geometry (yaw fixed at 0.0)
     await emitProgress(20, 'Skinning 3D vertices');
-    const { allV, allUvs, batches, partMeta } = buildPoseBatches(animPose, true);
+    const allV = skinPreparedGeometry(sceneGeom, animPose, 0.0, settings.mirror);
     await yieldToMain();
 
     if (allV.length === 0) {
@@ -680,10 +718,9 @@ export class RenderPipeline {
       };
     }
 
-    const { renderV } = recenterGeometry(allV, partMeta, settings.gifCenter);
+    const { renderV } = recenterGeometry(allV, sceneGeom.partMeta, settings.gifCenter);
 
     // 6. FAST 256px PREVIEW PASS (Requirement #4 & #5)
-    // Runs immediately in 256px so user doesn't stare at empty screen!
     if (onPreview) {
       try {
         await emitLog('Preview', 'Rendering fast 256px preview pass...');
@@ -699,18 +736,19 @@ export class RenderPipeline {
           Boolean(settings.invertDepth)
         );
 
-        const previewRgba = await drawBatchesSoftware(
+        const previewRgba = await rasterizeFrameFast(
           pV2d,
           allUvs,
-          batches,
+          flatBatches,
           pDepths,
+          previewSize,
+          previewSize,
           previewSize,
           previewSize,
           settings.alphaCutoff,
           'nearest'
         );
 
-        // Send preview to UI
         const previewCanvas = document.createElement('canvas');
         previewCanvas.width = previewSize;
         previewCanvas.height = previewSize;
@@ -745,18 +783,19 @@ export class RenderPipeline {
 
     let refinedBox: ViewBox = roughBox;
 
-    const roughRgba = await drawBatchesSoftware(
+    const roughRgba = await rasterizeFrameFast(
       roughV2d,
       allUvs,
-      batches,
+      flatBatches,
       roughDepths,
+      roughSize,
+      roughSize,
       roughSize,
       roughSize,
       settings.alphaCutoff,
       'nearest'
     );
 
-    // Compute bounding box
     const roughBbox = settings.focusMode === 'largest_component'
       ? largestComponentBbox(roughRgba, roughSize, roughSize, settings.alphaCutoff)
       : alphaBbox(roughRgba, roughSize, roughSize, settings.alphaCutoff);
@@ -766,10 +805,9 @@ export class RenderPipeline {
     }
     await yieldToMain();
 
-    // 8. PASS 2/2: Final render with refined camera box
+    // 8. PASS 2/2: Final render & downsample
     await emitProgress(60, 'Pass 2/2: Rasterizing high-resolution image');
 
-    // Clamp work buffer to 4096px max to avoid 20,480x20,480 memory blowup
     const MAX_WORK_SIZE = 4096;
     const targetW = settings.width;
     const targetH = settings.height;
@@ -781,7 +819,7 @@ export class RenderPipeline {
     }
     const padPx = Math.round(Math.min(workW, workH) * padFrac);
 
-    await emitLog('Rasterizer', `Pass 2/2: Rasterizing at ${workW}x${workH} with refined camera box (Exact Numba CPU loop)...`);
+    await emitLog('Rasterizer', `Pass 2/2: Rasterizing at ${workW}x${workH} -> ${targetW}x${targetH} (${hasGpu ? 'WebGL2 GPU' : 'CPU'})...`);
 
     const { verts2d: finalV2d, depths: finalDepths } = project(
       renderV,
@@ -793,33 +831,24 @@ export class RenderPipeline {
       Boolean(settings.invertDepth)
     );
 
-    const highResRgba = await drawBatchesSoftware(
+    const finalRgba = await rasterizeFrameFast(
       finalV2d,
       allUvs,
-      batches,
+      flatBatches,
       finalDepths,
       workW,
       workH,
+      settings.width,
+      settings.height,
       settings.alphaCutoff,
       settings.textureFilter,
       onProgress
     );
 
-    // 9. Downsample from supersample work buffer to final output resolution (if supersampled)
-    let finalRgba: Uint8Array;
-    if (workW !== settings.width || workH !== settings.height) {
-      await emitProgress(90, 'Downsampling to final resolution');
-      await emitLog('Rasterizer', `Downsampling ${workW}x${workH} -> ${settings.width}x${settings.height}...`);
-      finalRgba = await downsampleImage(highResRgba, workW, workH, settings.width, settings.height, onProgress);
-    } else {
-      finalRgba = highResRgba;
-    }
-
     let outputRgba = finalRgba;
     let outputWidth = settings.width;
     let outputHeight = settings.height;
 
-    // Apply trim based on transparent pixels (Requirement #2: magick -trim +repage)
     if (trimTransparentOption) {
       const trimmed = trimTransparent(finalRgba, settings.width, settings.height);
       outputRgba = trimmed.trimmedRgba;
@@ -850,5 +879,25 @@ export class RenderPipeline {
       isGif: false,
       isAnimated: false,
     };
+  }
+
+  public async renderSequence(
+    settings: RenderSettings,
+    onProgress?: ProgressCallback,
+    log?: LogCallback,
+    onPreview?: PreviewCallback,
+    trimTransparentOption: boolean = false
+  ): Promise<SequenceResult> {
+    if (!this.preparedBundle) {
+      throw new Error('No bundle loaded to render sequence');
+    }
+    return renderChoreographedSequence(
+      this.preparedBundle,
+      settings,
+      onProgress,
+      log,
+      onPreview,
+      trimTransparentOption
+    );
   }
 }
