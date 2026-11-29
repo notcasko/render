@@ -600,6 +600,131 @@ export async function downsampleImage(
   return dst;
 }
 
+function scanOpaqueBounds32(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  alphaThreshold: number,
+  scanX0: number = 0,
+  scanY0: number = 0,
+  scanX1: number = width,
+  scanY1: number = height
+): [number, number, number, number] | null {
+  const x0 = Math.max(0, scanX0);
+  const y0 = Math.max(0, scanY0);
+  const x1 = Math.min(width, scanX1);
+  const y1 = Math.min(height, scanY1);
+  if (x1 <= x0 || y1 <= y0) return null;
+
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+
+  if ((rgba.byteOffset & 3) === 0) {
+    const px32 = new Uint32Array(rgba.buffer, rgba.byteOffset, width * height);
+    for (let y = y0; y < y1; y++) {
+      const row = y * width;
+      let rowHit = false;
+      for (let x = x0; x < x1; x++) {
+        if ((px32[row + x] >>> 24) >= alphaThreshold) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          rowHit = true;
+        }
+      }
+      if (rowHit) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  } else {
+    for (let y = y0; y < y1; y++) {
+      const rowOffset = y * width * 4;
+      let rowHit = false;
+      for (let x = x0; x < x1; x++) {
+        if (rgba[rowOffset + x * 4 + 3] >= alphaThreshold) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          rowHit = true;
+        }
+      }
+      if (rowHit) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  return maxX < minX || maxY < minY ? null : [minX, minY, maxX, maxY];
+}
+
+export interface TightFrameCrop {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  crop: Uint8Array;
+}
+
+/**
+ * Extracts a frame's tight opaque bounding sub-rectangle (scanning only inside `roiHint`),
+ * avoiding retaining full multi-megabyte transparent borders during union-trimmed animations.
+ */
+export function extractTightFrameCrop(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  roiHint?: { x: number; y: number; w: number; h: number },
+  alphaThreshold: number = 1
+): TightFrameCrop {
+  const bounds = roiHint
+    ? scanOpaqueBounds32(rgba, width, height, alphaThreshold, roiHint.x, roiHint.y, roiHint.x + roiHint.w, roiHint.y + roiHint.h)
+    : scanOpaqueBounds32(rgba, width, height, alphaThreshold);
+
+  if (!bounds) {
+    return { x: 0, y: 0, w: 0, h: 0, crop: new Uint8Array(0) };
+  }
+
+  const [minX, minY, maxX, maxY] = bounds;
+  const cw = maxX - minX + 1;
+  const ch = maxY - minY + 1;
+  const crop = new Uint8Array(cw * ch * 4);
+  const srcStride = width * 4;
+  const rowBytes = cw * 4;
+
+  for (let y = 0; y < ch; y++) {
+    const sOff = (minY + y) * srcStride + minX * 4;
+    crop.set(rgba.subarray(sOff, sOff + rowBytes), y * rowBytes);
+  }
+  return { x: minX, y: minY, w: cw, h: ch, crop };
+}
+
+/**
+ * Blits a tight frame crop into a cleared union-trimmed RGBA canvas buffer.
+ */
+export function blitTightCrop(
+  src: TightFrameCrop,
+  originX: number,
+  originY: number,
+  dstRgba: Uint8Array,
+  dstW: number,
+  dstH: number
+): void {
+  new Uint32Array(dstRgba.buffer, dstRgba.byteOffset, dstW * dstH).fill(0);
+  if (src.w <= 0 || src.h <= 0) return;
+
+  const dx = src.x - originX;
+  const dy = src.y - originY;
+  const rowBytes = src.w * 4;
+  const dstStride = dstW * 4;
+  for (let y = 0; y < src.h; y++) {
+    const dOff = (dy + y) * dstStride + dx * 4;
+    const sOff = y * rowBytes;
+    dstRgba.set(src.crop.subarray(sOff, sOff + rowBytes), dOff);
+  }
+}
+
 /**
  * Crops an RGBA buffer to the minimal bounding box containing non-transparent pixels,
  * mimicking ImageMagick's `magick in.png -trim +repage out.png`.
@@ -610,38 +735,21 @@ export function trimTransparent(
   height: number,
   alphaThreshold: number = 1
 ): { trimmedRgba: Uint8Array; width: number; height: number; bbox: [number, number, number, number] } {
-  let minX = width;
-  let maxX = -1;
-  let minY = height;
-  let maxY = -1;
-
-  for (let y = 0; y < height; y++) {
-    const rowOffset = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      const a = rgba[rowOffset + x * 4 + 3];
-      if (a >= alphaThreshold) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  // If entirely transparent or empty, return original
-  if (maxX < minX || maxY < minY) {
+  const bounds = scanOpaqueBounds32(rgba, width, height, alphaThreshold);
+  if (!bounds) {
     return { trimmedRgba: rgba, width, height, bbox: [0, 0, width, height] };
   }
 
+  const [minX, minY, maxX, maxY] = bounds;
   const trimmedW = maxX - minX + 1;
   const trimmedH = maxY - minY + 1;
   const trimmedRgba = new Uint8Array(trimmedW * trimmedH * 4);
+  const srcStride = width * 4;
+  const rowBytes = trimmedW * 4;
 
   for (let y = 0; y < trimmedH; y++) {
-    const srcY = minY + y;
-    const srcRow = (srcY * width + minX) * 4;
-    const dstRow = y * trimmedW * 4;
-    trimmedRgba.set(rgba.subarray(srcRow, srcRow + trimmedW * 4), dstRow);
+    const srcRow = (minY + y) * srcStride + minX * 4;
+    trimmedRgba.set(rgba.subarray(srcRow, srcRow + rowBytes), y * rowBytes);
   }
 
   return {
@@ -668,34 +776,28 @@ export function trimFramesUnion(
   let maxY = -1;
 
   for (const frame of frames) {
-    for (let y = 0; y < height; y++) {
-      const rowOffset = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        const a = frame[rowOffset + x * 4 + 3];
-        if (a >= alphaThreshold) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
+    const bounds = scanOpaqueBounds32(frame, width, height, alphaThreshold);
+    if (bounds) {
+      if (bounds[0] < minX) minX = bounds[0];
+      if (bounds[1] < minY) minY = bounds[1];
+      if (bounds[2] > maxX) maxX = bounds[2];
+      if (bounds[3] > maxY) maxY = bounds[3];
     }
   }
 
-  // If entirely transparent or empty, return original
   if (maxX < minX || maxY < minY) {
     return { trimmedFrames: frames, width, height, bbox: [0, 0, width, height] };
   }
 
   const trimmedW = maxX - minX + 1;
   const trimmedH = maxY - minY + 1;
+  const srcStride = width * 4;
+  const rowBytes = trimmedW * 4;
   const trimmedFrames = frames.map((frame) => {
     const trimmed = new Uint8Array(trimmedW * trimmedH * 4);
     for (let y = 0; y < trimmedH; y++) {
-      const srcY = minY + y;
-      const srcRow = (srcY * width + minX) * 4;
-      const dstRow = y * trimmedW * 4;
-      trimmed.set(frame.subarray(srcRow, srcRow + trimmedW * 4), dstRow);
+      const srcRow = (minY + y) * srcStride + minX * 4;
+      trimmed.set(frame.subarray(srcRow, srcRow + rowBytes), y * rowBytes);
     }
     return trimmed;
   });

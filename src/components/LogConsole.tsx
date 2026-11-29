@@ -165,7 +165,7 @@ export const LogConsole: React.FC<LogConsoleProps> = ({
               title={`Click to open ${item.width}x${item.height} render from ${item.timestamp}`}
             >
               <img
-                src={item.dataUrl}
+                src={item.thumbnailUrl || item.displayDataUrl || item.dataUrl}
                 alt="Thumbnail"
                 className="w-7 h-7 object-contain rounded bg-[#0d0910] border border-[#3b2440]"
               />

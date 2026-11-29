@@ -33,14 +33,15 @@ export function bytesToMediaUrl(bytes: Uint8Array, mimeType: string): string {
  * Persistent fixed-size Web Worker pool with zero-copy Transferable dispatch
  * and event-driven backpressure when producers run faster than worker threads.
  */
-class WorkerTaskPool<Req extends { id: number }, Res extends { id: number }> {
+class WorkerTaskPool<Req extends { id: number }, Res extends { id: number; error?: string }> {
   private readonly workers: Worker[] = [];
   private readonly idle: Worker[] = [];
-  private readonly waiters: (() => void)[] = [];
+  private readonly waiters: { resolve: (w: Worker) => void; reject: (err: unknown) => void }[] = [];
   private readonly roomWaiters: (() => void)[] = [];
   private readonly pending = new Map<number, { resolve: (r: Res) => void; reject: (err: unknown) => void }>();
   private readonly maxWorkers: number;
   private broken = false;
+  private nextJobId = 1;
 
   constructor(createWorker: () => Worker, maxWorkers: number) {
     this.maxWorkers = maxWorkers;
@@ -51,7 +52,11 @@ class WorkerTaskPool<Req extends { id: number }, Res extends { id: number }> {
           const entry = this.pending.get(e.data.id);
           this.pending.delete(e.data.id);
           this.releaseWorker(w);
-          entry?.resolve(e.data);
+          if (e.data.error) {
+            entry?.reject(new Error(e.data.error));
+          } else {
+            entry?.resolve(e.data);
+          }
         };
         w.onerror = (err) => {
           this.broken = true;
@@ -82,26 +87,40 @@ class WorkerTaskPool<Req extends { id: number }, Res extends { id: number }> {
     }
     this.workers.length = 0;
     this.idle.length = 0;
+    const err = new Error('Worker pool terminated');
+    while (this.waiters.length > 0) {
+      this.waiters.shift()!.reject(err);
+    }
+    while (this.roomWaiters.length > 0) {
+      this.roomWaiters.shift()!();
+    }
   }
 
   private acquireWorker(): Promise<Worker> {
+    if (!this.isUsable()) {
+      return Promise.reject(new Error('Worker pool unavailable'));
+    }
     const free = this.idle.pop();
     if (free) return Promise.resolve(free);
-    return new Promise<Worker>((resolve) => {
-      this.waiters.push(() => resolve(this.idle.pop()!));
+    return new Promise<Worker>((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
     });
   }
 
   private releaseWorker(w: Worker): void {
-    this.idle.push(w);
+    if (this.broken) return;
     const next = this.waiters.shift();
-    if (next) next();
+    if (next) {
+      next.resolve(w);
+    } else {
+      this.idle.push(w);
+    }
     const room = this.roomWaiters.shift();
     if (room) room();
   }
 
   public async waitForQueueRoom(maxQueued: number): Promise<void> {
-    while (this.waiters.length >= maxQueued) {
+    while (this.isUsable() && this.waiters.length >= maxQueued) {
       await new Promise<void>((resolve) => this.roomWaiters.push(resolve));
     }
   }
@@ -110,14 +129,23 @@ class WorkerTaskPool<Req extends { id: number }, Res extends { id: number }> {
     if (!this.isUsable()) {
       return Promise.reject(new Error('Worker pool unavailable'));
     }
+    // Always mint a pool-unique job ID so concurrent encoders sharing this pool never collide in `pending`
+    const jobId = this.nextJobId++;
+    const wireMsg = { ...msg, id: jobId };
     return new Promise<Res>((resolve, reject) => {
       this.acquireWorker().then((w) => {
         if (this.broken) {
           reject(new Error('Worker pool broken'));
           return;
         }
-        this.pending.set(msg.id, { resolve, reject });
-        w.postMessage(msg, transfers);
+        this.pending.set(jobId, { resolve, reject });
+        try {
+          w.postMessage(wireMsg, transfers);
+        } catch (err) {
+          this.pending.delete(jobId);
+          this.releaseWorker(w);
+          reject(err);
+        }
       }, reject);
     });
   }
@@ -332,42 +360,142 @@ async function compressZlibNative(raw: Uint8Array): Promise<Uint8Array> {
   return out;
 }
 
-function buildPngSubFiltered(
-  src: Uint8Array,
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/**
+ * Fast 2x2-tapped downsampler for lightweight smooth UI animated previews (e.g. 4096px -> 768px).
+ */
+export function downsampleRgbaForPreview(
+  srcRgba: Uint8Array,
   srcW: number,
-  nx: number,
-  ny: number,
-  nw: number,
-  nh: number
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  reuseOut?: Uint8Array
 ): Uint8Array {
+  const out = reuseOut && reuseOut.byteLength === dstW * dstH * 4
+    ? reuseOut
+    : new Uint8Array(dstW * dstH * 4);
+  const rx = srcW / dstW;
+  const ry = srcH / dstH;
+  const xStep = Math.max(1, Math.floor(rx * 0.5));
+  const yStep = Math.max(1, Math.floor(ry * 0.5));
+  const srcStride = srcW * 4;
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = Math.min(srcH - 1, Math.floor(dy * ry));
+    const sy1 = Math.min(srcH - 1, sy0 + yStep);
+    const r0 = sy0 * srcStride;
+    const r1 = sy1 * srcStride;
+    const dRow = dy * dstW * 4;
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = Math.min(srcW - 1, Math.floor(dx * rx));
+      const sx1 = Math.min(srcW - 1, sx0 + xStep);
+      const i00 = r0 + sx0 * 4;
+      const i10 = r0 + sx1 * 4;
+      const i01 = r1 + sx0 * 4;
+      const i11 = r1 + sx1 * 4;
+      const d = dRow + dx * 4;
+      const a = (srcRgba[i00 + 3] + srcRgba[i10 + 3] + srcRgba[i01 + 3] + srcRgba[i11 + 3] + 2) >> 2;
+      if (a === 0) {
+        out[d] = 0;
+        out[d + 1] = 0;
+        out[d + 2] = 0;
+        out[d + 3] = 0;
+      } else {
+        out[d + 0] = (srcRgba[i00 + 0] + srcRgba[i10 + 0] + srcRgba[i01 + 0] + srcRgba[i11 + 0] + 2) >> 2;
+        out[d + 1] = (srcRgba[i00 + 1] + srcRgba[i10 + 1] + srcRgba[i01 + 1] + srcRgba[i11 + 1] + 2) >> 2;
+        out[d + 2] = (srcRgba[i00 + 2] + srcRgba[i10 + 2] + srcRgba[i01 + 2] + srcRgba[i11 + 2] + 2) >> 2;
+        out[d + 3] = a;
+      }
+    }
+  }
+  return out;
+}
+
+function buildPngAdaptiveFiltered(raw: Uint8Array, nw: number, nh: number): Uint8Array {
   const bpl = nw * 4;
   const out = new Uint8Array(nh * (1 + bpl));
+  const row0 = new Uint8Array(bpl);
+  const row1 = new Uint8Array(bpl);
+  const row2 = new Uint8Array(bpl);
+  const row4 = new Uint8Array(bpl);
+
   for (let y = 0; y < nh; y++) {
-    const srcOff = ((ny + y) * srcW + nx) * 4;
-    const dstOff = y * (1 + bpl);
-    out[dstOff] = 1; // PNG Sub filter
-    const p = dstOff + 1;
-    out[p + 0] = src[srcOff + 0];
-    out[p + 1] = src[srcOff + 1];
-    out[p + 2] = src[srcOff + 2];
-    out[p + 3] = src[srcOff + 3];
-    for (let x = 4; x < bpl; x++) {
-      out[p + x] = (src[srcOff + x] - src[srcOff + x - 4]) & 0xff;
+    const s = y * bpl;
+    const prevOff = (y - 1) * bpl;
+    let sad0 = 0;
+    let sad1 = 0;
+    let sad2 = 0;
+    let sad4 = 0;
+
+    for (let x = 0; x < bpl; x++) {
+      const cur = raw[s + x];
+      const a = x >= 4 ? raw[s + x - 4] : 0;
+      const b = y > 0 ? raw[prevOff + x] : 0;
+      const c = x >= 4 && y > 0 ? raw[prevOff + x - 4] : 0;
+
+      row0[x] = cur;
+      sad0 += cur < 128 ? cur : 256 - cur;
+
+      const v1 = (cur - a) & 255;
+      row1[x] = v1;
+      sad1 += v1 < 128 ? v1 : 256 - v1;
+
+      const v2 = (cur - b) & 255;
+      row2[x] = v2;
+      sad2 += v2 < 128 ? v2 : 256 - v2;
+
+      const p = a + b - c;
+      const pa = p >= a ? p - a : a - p;
+      const pb = p >= b ? p - b : b - p;
+      const pc = p >= c ? p - c : c - p;
+      const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      const v4 = (cur - pr) & 255;
+      row4[x] = v4;
+      sad4 += v4 < 128 ? v4 : 256 - v4;
     }
+
+    let bestT = 0;
+    let bestSad = sad0;
+    let bestRow = row0;
+    if (sad1 < bestSad) { bestSad = sad1; bestT = 1; bestRow = row1; }
+    if (sad2 < bestSad) { bestSad = sad2; bestT = 2; bestRow = row2; }
+    if (sad4 < bestSad) { bestSad = sad4; bestT = 4; bestRow = row4; }
+
+    const d = y * (1 + bpl);
+    out[d] = bestT;
+    out.set(bestRow, d + 1);
   }
   return out;
 }
 
 function packTightRect(
   src: Uint8Array,
+  prev32: Uint32Array | null,
   srcW: number,
   nx: number,
   ny: number,
   nw: number,
-  nh: number
+  nh: number,
+  zeroUnchanged: boolean
 ): ArrayBuffer {
   const rowBytes = nw * 4;
   const raw = new Uint8Array(nh * rowBytes);
+  if (zeroUnchanged && prev32) {
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength >> 2);
+    const dst32 = new Uint32Array(raw.buffer);
+    for (let y = 0; y < nh; y++) {
+      const sRow = (ny + y) * srcW + nx;
+      const dRow = y * nw;
+      for (let x = 0; x < nw; x++) {
+        const c = src32[sRow + x];
+        dst32[dRow + x] = c === prev32[sRow + x] ? 0 : c;
+      }
+    }
+    return raw.buffer;
+  }
+
   if (nx === 0 && nw === srcW) {
     const startOff = ny * srcW * 4;
     raw.set(src.subarray(startOff, startOff + nh * rowBytes), 0);
@@ -381,7 +509,7 @@ function packTightRect(
   return raw.buffer;
 }
 
-function findDirtyRect(
+function findDirtyRectAndBlend(
   prev32: Uint32Array,
   cur32: Uint32Array,
   w: number,
@@ -390,20 +518,27 @@ function findDirtyRect(
   scanY0: number = 0,
   scanX1: number = w,
   scanY1: number = h
-): { nx: number; ny: number; nw: number; nh: number } {
+): { nx: number; ny: number; nw: number; nh: number; blend: number } {
   let minX = w;
   let minY = h;
   let maxX = -1;
   let maxY = -1;
+  let canOverBlend = IS_LITTLE_ENDIAN;
 
   for (let y = scanY0; y < scanY1; y++) {
     const row = y * w;
     let rowDirty = false;
     for (let x = scanX0; x < scanX1; x++) {
-      if (cur32[row + x] !== prev32[row + x]) {
+      const c = cur32[row + x];
+      const p = prev32[row + x];
+      if (c !== p) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         rowDirty = true;
+        // OVER (blend=1) is bit-exact across integer/premul decoders only when changed pixels are opaque (ca=255)
+        if (canOverBlend && (c >>> 24) !== 255) {
+          canOverBlend = false;
+        }
       }
     }
     if (rowDirty) {
@@ -413,9 +548,26 @@ function findDirtyRect(
   }
 
   if (maxX < 0) {
-    return { nx: 0, ny: 0, nw: 1, nh: 1 };
+    const p0 = prev32[0];
+    const zeroOk = IS_LITTLE_ENDIAN && (p0 === 0 || (p0 >>> 24) === 255);
+    return { nx: 0, ny: 0, nw: 1, nh: 1, blend: zeroOk ? 1 : 0 };
   }
-  return { nx: minX, ny: minY, nw: maxX - minX + 1, nh: maxY - minY + 1 };
+
+  // Zeroing unchanged pixels inside the dirty rect with OVER (blend=1) is bit-exact only when prev is 0 or opaque (alpha=255)
+  if (canOverBlend) {
+    outer: for (let y = minY; y <= maxY; y++) {
+      const row = y * w;
+      for (let x = minX; x <= maxX; x++) {
+        const p = prev32[row + x];
+        if (cur32[row + x] === p && p !== 0 && (p >>> 24) < 255) {
+          canOverBlend = false;
+          break outer;
+        }
+      }
+    }
+  }
+
+  return { nx: minX, ny: minY, nw: maxX - minX + 1, nh: maxY - minY + 1, blend: canOverBlend ? 1 : 0 };
 }
 
 interface ApngWorkerReq {
@@ -433,46 +585,84 @@ interface ApngWorkerRes {
 const APNG_WORKER_SOURCE = `
 self.onmessage = async (e) => {
   const { id, nw, nh, buf } = e.data;
-  const raw = new Uint8Array(buf);
-  const bpl = nw * 4;
-  const filtered = new Uint8Array(nh * (1 + bpl));
-  for (let y = 0; y < nh; y++) {
-    const sOff = y * bpl;
-    const dOff = y * (1 + bpl);
-    filtered[dOff] = 1;
-    const p = dOff + 1;
-    filtered[p] = raw[sOff];
-    filtered[p + 1] = raw[sOff + 1];
-    filtered[p + 2] = raw[sOff + 2];
-    filtered[p + 3] = raw[sOff + 3];
-    for (let x = 4; x < bpl; x++) {
-      filtered[p + x] = (raw[sOff + x] - raw[sOff + x - 4]) & 255;
-    }
-  }
-  const cs = new CompressionStream('deflate');
-  const writer = cs.writable.getWriter();
-  const writeDone = writer.write(filtered).then(() => writer.close());
-  const reader = cs.readable.getReader();
-  const chunks = [];
-  let total = 0;
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      total += value.byteLength;
+    const raw = new Uint8Array(buf);
+    const bpl = nw * 4;
+    const filtered = new Uint8Array(nh * (1 + bpl));
+    const row0 = new Uint8Array(bpl);
+    const row1 = new Uint8Array(bpl);
+    const row2 = new Uint8Array(bpl);
+    const row4 = new Uint8Array(bpl);
+
+    for (let y = 0; y < nh; y++) {
+      const s = y * bpl;
+      const prevOff = (y - 1) * bpl;
+      let sad0 = 0, sad1 = 0, sad2 = 0, sad4 = 0;
+
+      for (let x = 0; x < bpl; x++) {
+        const cur = raw[s + x];
+        const a = x >= 4 ? raw[s + x - 4] : 0;
+        const b = y > 0 ? raw[prevOff + x] : 0;
+        const c = (x >= 4 && y > 0) ? raw[prevOff + x - 4] : 0;
+
+        row0[x] = cur;
+        sad0 += cur < 128 ? cur : 256 - cur;
+
+        const v1 = (cur - a) & 255;
+        row1[x] = v1;
+        sad1 += v1 < 128 ? v1 : 256 - v1;
+
+        const v2 = (cur - b) & 255;
+        row2[x] = v2;
+        sad2 += v2 < 128 ? v2 : 256 - v2;
+
+        const p = a + b - c;
+        const pa = p >= a ? p - a : a - p;
+        const pb = p >= b ? p - b : b - p;
+        const pc = p >= c ? p - c : c - p;
+        const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        const v4 = (cur - pr) & 255;
+        row4[x] = v4;
+        sad4 += v4 < 128 ? v4 : 256 - v4;
+      }
+
+      let bestT = 0, bestSad = sad0, bestRow = row0;
+      if (sad1 < bestSad) { bestSad = sad1; bestT = 1; bestRow = row1; }
+      if (sad2 < bestSad) { bestSad = sad2; bestT = 2; bestRow = row2; }
+      if (sad4 < bestSad) { bestSad = sad4; bestT = 4; bestRow = row4; }
+
+      const d = y * (1 + bpl);
+      filtered[d] = bestT;
+      filtered.set(bestRow, d + 1);
     }
-    await writeDone;
-  } finally {
-    reader.releaseLock();
+
+    const cs = new CompressionStream('deflate');
+    const writer = cs.writable.getWriter();
+    const writeDone = writer.write(filtered).then(() => writer.close());
+    const reader = cs.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await writeDone;
+    } finally {
+      reader.releaseLock();
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], off);
+      off += chunks[i].byteLength;
+    }
+    self.postMessage({ id, buf: out.buffer }, [out.buffer]);
+  } catch (err) {
+    self.postMessage({ id, error: err && err.message ? err.message : String(err) });
   }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i], off);
-    off += chunks[i].byteLength;
-  }
-  self.postMessage({ id, buf: out.buffer }, [out.buffer]);
 };
 `;
 
@@ -516,12 +706,13 @@ interface ApngFrameRect {
   ny: number;
   nw: number;
   nh: number;
+  blend: number;
 }
 
 /**
  * Lossless 32-bit RGBA APNG encoder that diffs consecutive frames against an optional
- * ROI hint, filters on Web Workers, and compresses chunks concurrently using
- * per-worker native `CompressionStream('deflate')` pipelines.
+ * ROI hint, filters adaptively on Web Workers (None/Sub/Up/Paeth + lossless OVER blend),
+ * and compresses chunks concurrently using per-worker native `CompressionStream('deflate')`.
  */
 export class ApngStreamEncoder {
   private readonly width: number;
@@ -607,8 +798,11 @@ export class ApngStreamEncoder {
 
     const rect: ApngFrameRect =
       idx === 0
-        ? { nx: 0, ny: 0, nw: w, nh: h }
-        : findDirtyRect(this.prev32, cur32, w, h, scanX0, scanY0, scanX1, scanY1);
+        ? { nx: 0, ny: 0, nw: w, nh: h, blend: 0 }
+        : findDirtyRectAndBlend(this.prev32, cur32, w, h, scanX0, scanY0, scanX1, scanY1);
+
+    const zeroUnchanged = idx > 0 && rect.blend === 1;
+    const rawBuf = packTightRect(rgba, zeroUnchanged ? this.prev32 : null, w, rect.nx, rect.ny, rect.nw, rect.nh, zeroUnchanged);
 
     if (useRoi) {
       const span = scanX1 - scanX0;
@@ -629,15 +823,16 @@ export class ApngStreamEncoder {
 
     const pool = this.workerPool;
     if (pool && pool.isUsable()) {
-      await pool.waitForQueueRoom(pool.capacity);
-      const buf = packTightRect(rgba, w, rect.nx, rect.ny, rect.nw, rect.nh);
+      const maxQueued = rect.nw * rect.nh >= 2_000_000 ? Math.min(pool.capacity, 3) : pool.capacity;
+      await pool.waitForQueueRoom(maxQueued);
       const job = pool
-        .enqueue({ id: idx, nw: rect.nw, nh: rect.nh, buf }, [buf])
+        .enqueue({ id: idx, nw: rect.nw, nh: rect.nh, buf: rawBuf }, [rawBuf])
         .then((res) => {
           this.compressed[idx] = new Uint8Array(res.buf);
         })
-        .catch(async () => {
-          const filtered = buildPngSubFiltered(rgba, w, rect.nx, rect.ny, rect.nw, rect.nh);
+        .catch(async (err) => {
+          if (rawBuf.byteLength !== rect.nw * rect.nh * 4) throw err;
+          const filtered = buildPngAdaptiveFiltered(new Uint8Array(rawBuf), rect.nw, rect.nh);
           this.compressed[idx] = await compressZlibNative(filtered);
         });
       this.jobs.push(job);
@@ -648,7 +843,7 @@ export class ApngStreamEncoder {
       await new Promise<void>((resolve) => this.roomWaiters.push(resolve));
     }
 
-    const filtered = buildPngSubFiltered(rgba, w, rect.nx, rect.ny, rect.nw, rect.nh);
+    const filtered = buildPngAdaptiveFiltered(new Uint8Array(rawBuf), rect.nw, rect.nh);
     const job = this.acquireFallbackSlot().then(async () => {
       try {
         this.compressed[idx] = await compressZlibNative(filtered);
@@ -736,7 +931,7 @@ export class ApngStreamEncoder {
           dv.setUint16(p + 20, this.delayMs);
           dv.setUint16(p + 22, 1000);
           out[p + 24] = 0;
-          out[p + 25] = 0;
+          out[p + 25] = r.blend;
         });
       }
       const cd = this.compressed[i];

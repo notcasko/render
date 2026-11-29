@@ -10,6 +10,18 @@ import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions
 import { TextureIsland } from './engine/textureIslands';
 import { DecodedTexture, decodedTextureToDataUrl } from './engine/unityBundle';
 
+function rgbaToPngDataUrl(rgba: Uint8Array, width: number, height: number): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  const imgData = ctx.createImageData(width, height);
+  imgData.data.set(rgba);
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
 export const App: React.FC = () => {
   const [npId, setNpId] = useState<string>('');
   const [selectedClip, setSelectedClip] = useState<string>('');
@@ -67,6 +79,9 @@ export const App: React.FC = () => {
   const [renderHistory, setRenderHistory] = useState<RenderHistoryItem[]>([]);
   const [renderedDims, setRenderedDims] = useState<{ width: number; height: number }>({ width: 1024, height: 1024 });
   const [finalImageDataUrl, setFinalImageDataUrl] = useState<string | null>(null);
+  const [viewportDisplayUrl, setViewportDisplayUrl] = useState<string | null>(null);
+  const [staticFallbackUrl, setStaticFallbackUrl] = useState<string | null>(null);
+  const [isViewportAnimated, setIsViewportAnimated] = useState<boolean>(false);
   const [fastPreviewDataUrl, setFastPreviewDataUrl] = useState<string | null>(null);
   const [hasBundle, setHasBundle] = useState<boolean>(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
@@ -196,6 +211,9 @@ export const App: React.FC = () => {
     if (!url) return;
 
     setFinalImageDataUrl(url);
+    setViewportDisplayUrl(url);
+    setStaticFallbackUrl(url);
+    setIsViewportAnimated(false);
     setRenderedDims({ width: tex.width, height: tex.height });
     setIsGifResult(false);
     setSelectedImageName(tex.name);
@@ -323,6 +341,7 @@ export const App: React.FC = () => {
             animFormat,
           };
 
+      let localFastPreview = '';
       const result = await pipelineRef.current.render(
         effectiveSettings,
         activeSelection,
@@ -335,6 +354,7 @@ export const App: React.FC = () => {
           },
           onPreview: (previewCanvas) => {
             const previewUrl = previewCanvas.toDataURL('image/png');
+            localFastPreview = previewUrl;
             setFastPreviewDataUrl(previewUrl);
           },
         },
@@ -348,24 +368,24 @@ export const App: React.FC = () => {
         url = result.dataUrl;
         setIsGifResult(result.animFormat === 'gif');
       } else {
-        const canvas = document.createElement('canvas');
-        canvas.width = result.width;
-        canvas.height = result.height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const imgData = ctx.createImageData(result.width, result.height);
-          imgData.data.set(result.rgba);
-          ctx.putImageData(imgData, 0, 0);
-          url = canvas.toDataURL('image/png');
-        }
+        url = rgbaToPngDataUrl(result.rgba, result.width, result.height);
         setIsGifResult(false);
       }
+
+      const displayUrl = result.displayDataUrl || url;
+      const staticStillUrl = result.staticPreviewRgba && result.staticPreviewWidth && result.staticPreviewHeight
+        ? rgbaToPngDataUrl(result.staticPreviewRgba, result.staticPreviewWidth, result.staticPreviewHeight)
+        : (localFastPreview || (!result.isAnimated ? url : ''));
+      const thumbUrl = staticStillUrl || displayUrl || url;
 
       if (isFastPreviewOnly) {
         setFastPreviewDataUrl(url);
         addLog('Preview', `256px Fast Preview updated in preview card: ${npId} (${selectedClip})`);
       } else {
         setFinalImageDataUrl(url);
+        setViewportDisplayUrl(displayUrl);
+        setStaticFallbackUrl(staticStillUrl || null);
+        setIsViewportAnimated(Boolean(result.isAnimated));
         setRenderedDims({ width: result.width, height: result.height });
 
         // Update texture islands for Undress modal
@@ -385,6 +405,8 @@ export const App: React.FC = () => {
           width: result.width,
           height: result.height,
           dataUrl: url,
+          displayDataUrl: displayUrl,
+          thumbnailUrl: thumbUrl,
           isFastPreview: false,
           renderTimeMs: result.renderTimeMs,
           isGif: result.animFormat === 'gif',
@@ -402,7 +424,7 @@ export const App: React.FC = () => {
           undefined,
           'success',
           histId,
-          url
+          thumbUrl
         );
       }
     } catch (err: any) {
@@ -441,6 +463,9 @@ export const App: React.FC = () => {
 
       setRenderTimeMs(result.renderTimeMs);
       setFinalImageDataUrl(result.dataUrl);
+      setViewportDisplayUrl(result.dataUrl);
+      setStaticFallbackUrl(null);
+      setIsViewportAnimated(true);
       setRenderedDims({ width: result.width, height: result.height });
       setIsGifResult(result.animFormat === 'gif');
       setSequenceFrameCount(result.frameCount || 96);
@@ -454,6 +479,7 @@ export const App: React.FC = () => {
         width: result.width,
         height: result.height,
         dataUrl: result.dataUrl,
+        thumbnailUrl: fastPreviewDataUrl || result.dataUrl,
         isFastPreview: false,
         renderTimeMs: result.renderTimeMs,
         isGif: result.animFormat === 'gif',
@@ -469,7 +495,7 @@ export const App: React.FC = () => {
         undefined,
         'success',
         histId,
-        result.dataUrl
+        fastPreviewDataUrl || result.dataUrl
       );
     } catch (err: any) {
       addLog('Error', `Sequence render failed: ${err.message}`, undefined, 'error');
@@ -482,6 +508,10 @@ export const App: React.FC = () => {
 
   const handleSelectHistoryItem = (item: RenderHistoryItem) => {
     setFinalImageDataUrl(item.dataUrl);
+    setViewportDisplayUrl(item.displayDataUrl || item.dataUrl);
+    setStaticFallbackUrl(item.thumbnailUrl || null);
+    setIsViewportAnimated(Boolean(item.isAnimated));
+    setIsGifResult(Boolean(item.isGif));
     setRenderedDims({ width: item.width, height: item.height });
     setRenderTimeMs(item.renderTimeMs);
     addLog(
@@ -586,6 +616,9 @@ export const App: React.FC = () => {
         <div className="flex flex-col flex-1 overflow-hidden">
           <CanvasViewport
             finalImageDataUrl={finalImageDataUrl}
+            displayImageUrl={viewportDisplayUrl}
+            staticFallbackUrl={staticFallbackUrl}
+            isAnimated={isViewportAnimated}
             isRendering={isRendering}
             renderTimeMs={renderTimeMs}
             width={renderedDims.width}
@@ -628,7 +661,12 @@ export const App: React.FC = () => {
           setGifEndFrame={setGifEndFrame}
           fastPreviewDataUrl={fastPreviewDataUrl}
           onRenderFastPreview={() => handleRender(true)}
-          onOpenPreviewInMain={(url) => setFinalImageDataUrl(url)}
+          onOpenPreviewInMain={(url) => {
+            setFinalImageDataUrl(url);
+            setViewportDisplayUrl(url);
+            setStaticFallbackUrl(url);
+            setIsViewportAnimated(false);
+          }}
           trimTransparent={trimTransparent}
           setTrimTransparent={setTrimTransparent}
           animFormat={animFormat}

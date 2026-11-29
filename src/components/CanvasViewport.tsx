@@ -1,8 +1,11 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { ZoomIn, ZoomOut, Maximize2, Minimize2, Image as ImageIcon } from 'lucide-react';
+import { ZoomIn, ZoomOut, Maximize2, Minimize2, Image as ImageIcon, Play, Pause } from 'lucide-react';
 
 interface CanvasViewportProps {
   finalImageDataUrl: string | null;
+  displayImageUrl?: string | null;
+  staticFallbackUrl?: string | null;
+  isAnimated?: boolean;
   isRendering: boolean;
   renderTimeMs: number | null;
   width: number;
@@ -13,6 +16,10 @@ interface CanvasViewportProps {
 
 export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   finalImageDataUrl,
+  displayImageUrl,
+  staticFallbackUrl,
+  isAnimated = false,
+  isRendering,
   width,
   height,
   npId,
@@ -23,7 +30,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isFitMode, setIsFitMode] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
+
+  useEffect(() => {
+    setIsPaused(false);
+  }, [finalImageDataUrl]);
+
+  const effectivePreviewUrl = isAnimated
+    ? ((isPaused || isRendering) && staticFallbackUrl
+        ? staticFallbackUrl
+        : (displayImageUrl || finalImageDataUrl))
+    : finalImageDataUrl;
+  const isSmoothScaledPreview = Boolean(isAnimated && displayImageUrl && displayImageUrl !== finalImageDataUrl);
 
   const calculateFitScale = useCallback(() => {
     if (!containerRef.current) return 1.0;
@@ -130,7 +149,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       <div className="absolute inset-0 opacity-20 pointer-events-none bg-[radial-gradient(#2d1f32_1px,transparent_1px)] [background-size:16px_16px]" />
 
       {/* Main Render View */}
-      {finalImageDataUrl ? (
+      {effectivePreviewUrl ? (
         <div
           className="relative flex items-center justify-center shadow-2xl"
           style={{
@@ -149,7 +168,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             }}
           >
             <img
-              src={finalImageDataUrl}
+              src={effectivePreviewUrl}
               alt="FGO Render Result"
               style={{
                 width: `${width}px`,
@@ -196,6 +215,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
       {/* Zoom / Viewport Controls with Reset Toggle (Requirement #6) */}
       <div className="absolute bottom-4 right-4 z-30 flex items-center bg-[#140f16]/95 backdrop-blur border border-[#3b2440] rounded-md overflow-hidden shadow-lg">
+        {isAnimated && staticFallbackUrl && (
+          <button
+            onClick={() => setIsPaused((p) => !p)}
+            className="flex items-center gap-1 p-1.5 px-2 hover:bg-[#221626] text-gray-200 border-r border-[#3b2440] text-[11px] font-mono transition-colors"
+            title={isPaused ? 'Resume animation playback' : 'Pause animation on frame 0'}
+          >
+            {isPaused ? <Play className="w-3.5 h-3.5 text-emerald-400" /> : <Pause className="w-3.5 h-3.5 text-amber-400" />}
+            <span>{isPaused ? 'Play' : isSmoothScaledPreview ? 'Smooth' : 'Pause'}</span>
+          </button>
+        )}
         <button
           onClick={() => {
             setScale((s) => Math.min(s * 1.25, 10.0));

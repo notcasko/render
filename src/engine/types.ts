@@ -161,6 +161,8 @@ export interface RenderHistoryItem {
   width: number;
   height: number;
   dataUrl: string;
+  displayDataUrl?: string;
+  thumbnailUrl?: string;
   isFastPreview: boolean;
   renderTimeMs: number;
   isGif?: boolean;

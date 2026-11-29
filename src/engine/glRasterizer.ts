@@ -121,7 +121,8 @@ void main() {
       count++;
     }
   }
-  fragColor = count > 0 ? (sum / float(count)) : vec4(0.0);
+  vec4 avg = count > 0 ? (sum / float(count)) : vec4(0.0);
+  fragColor = avg.a >= (0.5 / 255.0) ? avg : vec4(0.0);
 }
 `;
 

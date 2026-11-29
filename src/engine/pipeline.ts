@@ -15,9 +15,23 @@ import { enrichPreparedBundleMetadata } from './bundleAnalysis';
 import { getClipInfo, prepareClipSampler, samplePreparedPose } from './animation';
 import { applyAnchor, prepareSceneGeometry, recenterGeometry, skinPreparedGeometry } from './skinning';
 import { project, refineViewBoxFromPixelBbox, alphaBbox, largestComponentBbox, viewBoxForVerts } from './projection';
-import { flattenRenderBatches, trimTransparent, trimFramesUnion, yieldToMain } from './rasterizer';
+import {
+  blitTightCrop,
+  extractTightFrameCrop,
+  flattenRenderBatches,
+  TightFrameCrop,
+  trimTransparent,
+  yieldToMain,
+} from './rasterizer';
 import { getGlRasterizer, PixelRoi, rasterizeFrameFast } from './glRasterizer';
-import { ApngStreamEncoder, encodeApngFrames, encodeGifFrames, GifStreamEncoder, supportsNativeDeflate } from './animEncoder';
+import {
+  ApngStreamEncoder,
+  downsampleRgbaForPreview,
+  encodeApngFrames,
+  encodeGifFrames,
+  GifStreamEncoder,
+  supportsNativeDeflate,
+} from './animEncoder';
 import { extractTextureIslands, getExcludedTrianglesForEntry, TextureIsland } from './textureIslands';
 import { renderChoreographedSequence, SequenceResult } from './sequence';
 
@@ -293,6 +307,10 @@ export class RenderPipeline {
     isAnimated: boolean;
     animFormat?: 'apng' | 'gif';
     dataUrl?: string;
+    displayDataUrl?: string;
+    staticPreviewRgba?: Uint8Array;
+    staticPreviewWidth?: number;
+    staticPreviewHeight?: number;
     frameCount?: number;
   }> {
     const startTime = performance.now();
@@ -541,11 +559,32 @@ export class RenderPipeline {
       const useStreamGif = animFormat === 'gif' && !trimTransparentOption;
       const apngStream = useStreamApng ? new ApngStreamEncoder(targetW, targetH, delayMs) : null;
       const gifStream = useStreamGif ? new GifStreamEncoder(targetW, targetH, delayMs) : null;
-      // Reuse a single target RGBA buffer when APNG consumes synchronously to eliminate GBs of GC churn
-      const reusableRgba = apngStream ? new Uint8Array(targetW * targetH * 4) : undefined;
+
+      // When exporting heavy animations (>1024px), also produce a lightweight <=768px animated preview
+      // so Chromium doesn't stutter or flicker uploading 67MB GPU textures 30x/sec, while Save exports full-res.
+      const MAX_DISPLAY_DIM = 768;
+      const needLightweightDisplay = !trimTransparentOption && (targetW > 1024 || targetH > 1024);
+      const dispScale = needLightweightDisplay ? Math.min(MAX_DISPLAY_DIM / targetW, MAX_DISPLAY_DIM / targetH) : 1;
+      const dispW = Math.max(1, Math.round(targetW * dispScale));
+      const dispH = Math.max(1, Math.round(targetH * dispScale));
+      const previewStream = needLightweightDisplay
+        ? (supportsNativeDeflate() ? new ApngStreamEncoder(dispW, dispH, delayMs) : new GifStreamEncoder(dispW, dispH, delayMs))
+        : null;
+      const previewReusable = previewStream instanceof ApngStreamEncoder ? new Uint8Array(dispW * dispH * 4) : undefined;
+
+      // Reuse a single target RGBA buffer when APNG or tight-crop trim consumes synchronously to eliminate GBs of GC churn
+      const reusableRgba = (apngStream || trimTransparentOption) ? new Uint8Array(targetW * targetH * 4) : undefined;
       const frameRoi: PixelRoi = { x: 0, y: 0, w: targetW, h: targetH };
       let firstFrameRgba: Uint8Array | null = null;
-      const allFramesRgba: Uint8Array[] = (apngStream || gifStream) ? [] : new Array(totalFrames);
+      let firstDisplayRgba: Uint8Array | null = null;
+      let staticDisplayW = 0;
+      let staticDisplayH = 0;
+      const tightCrops: TightFrameCrop[] = trimTransparentOption ? new Array(totalFrames) : [];
+      let trimMinX = targetW;
+      let trimMinY = targetH;
+      let trimMaxX = -1;
+      let trimMaxY = -1;
+      const allFramesRgba: Uint8Array[] = (apngStream || gifStream || trimTransparentOption) ? [] : new Array(totalFrames);
 
       let lastUiUpdate = performance.now();
       let gpuMs = 0;
@@ -554,7 +593,7 @@ export class RenderPipeline {
 
       for (let i = 0; i < totalFrames; i++) {
         const f = startFrame + i;
-        const pct = Math.round(20 + (i / totalFrames) * 70);
+        const pct = Math.round(20 + (i / totalFrames) * (trimTransparentOption ? 55 : 70));
         const now = performance.now();
         if (!hasGpu) {
           const tUi0 = performance.now();
@@ -596,11 +635,44 @@ export class RenderPipeline {
         );
         const tPush0 = performance.now();
         gpuMs += tPush0 - tGpu0;
-        if (apngStream) {
-          if (i === 0) firstFrameRgba = frameRgba.slice();
+
+        if (i === 0) {
+          if (!trimTransparentOption) {
+            firstFrameRgba = frameRgba.byteLength <= 1024 * 1024 * 4 ? frameRgba.slice() : null;
+          }
+          if (targetW > 1024 || targetH > 1024) {
+            const pScale = Math.min(768 / targetW, 768 / targetH);
+            staticDisplayW = Math.max(1, Math.round(targetW * pScale));
+            staticDisplayH = Math.max(1, Math.round(targetH * pScale));
+            firstDisplayRgba = downsampleRgbaForPreview(frameRgba, targetW, targetH, staticDisplayW, staticDisplayH);
+          } else {
+            staticDisplayW = targetW;
+            staticDisplayH = targetH;
+            firstDisplayRgba = frameRgba.slice();
+          }
+        }
+
+        if (previewStream) {
+          const pFrame = downsampleRgbaForPreview(frameRgba, targetW, targetH, dispW, dispH, previewReusable);
+          if (previewStream instanceof ApngStreamEncoder) {
+            await previewStream.pushFrame(pFrame);
+          } else {
+            await previewStream.pushFrame(pFrame, previewReusable === undefined);
+          }
+        }
+
+        if (trimTransparentOption) {
+          const tight = extractTightFrameCrop(frameRgba, targetW, targetH, frameRoi, 1);
+          tightCrops[i] = tight;
+          if (tight.w > 0 && tight.h > 0) {
+            if (tight.x < trimMinX) trimMinX = tight.x;
+            if (tight.y < trimMinY) trimMinY = tight.y;
+            if (tight.x + tight.w - 1 > trimMaxX) trimMaxX = tight.x + tight.w - 1;
+            if (tight.y + tight.h - 1 > trimMaxY) trimMaxY = tight.y + tight.h - 1;
+          }
+        } else if (apngStream) {
           await apngStream.pushFrame(frameRgba, frameRoi);
         } else if (gifStream) {
-          if (i === 0) firstFrameRgba = frameRgba.slice();
           await gifStream.pushFrame(frameRgba, true);
         } else {
           allFramesRgba[i] = frameRgba;
@@ -609,28 +681,14 @@ export class RenderPipeline {
       }
       const rastMs = performance.now() - tRastStart;
 
-      // Optional union trim across all frames
-      let finalFrames = allFramesRgba;
-      let outWidth = settings.width;
-      let outHeight = settings.height;
-
-      if (!apngStream && !gifStream && trimTransparentOption) {
-        const trimmed = trimFramesUnion(allFramesRgba, settings.width, settings.height);
-        finalFrames = trimmed.trimmedFrames;
-        outWidth = trimmed.width;
-        outHeight = trimmed.height;
-        await emitLog(
-          'Rasterizer',
-          `Trimmed transparent borders across all ${totalFrames} frames: ${settings.width}x${settings.height} -> ${outWidth}x${outHeight} (ImageMagick union trim)`,
-          undefined,
-          'info'
-        );
-      }
-
-      // C. Encode animation (APNG or GIF)
-      const tEncStart = performance.now();
+      // Resolve union trim dimensions & stream tight crops into encoder
+      let outWidth = targetW;
+      let outHeight = targetH;
       let animDataUrl = '';
+      let displayDataUrl: string | undefined;
       let fileByteLength = 0;
+
+      const tEncStart = performance.now();
       let lastFinishUi = performance.now();
       const emitFinishProgress = (verb: string) => (done: number, total: number) => {
         const now = performance.now();
@@ -640,7 +698,108 @@ export class RenderPipeline {
         }
       };
 
-      if (apngStream) {
+      if (trimTransparentOption) {
+        const hasAnyOpaque = trimMaxX >= trimMinX && trimMaxY >= trimMinY;
+        const originX = hasAnyOpaque ? trimMinX : 0;
+        const originY = hasAnyOpaque ? trimMinY : 0;
+        outWidth = hasAnyOpaque ? (trimMaxX - trimMinX + 1) : targetW;
+        outHeight = hasAnyOpaque ? (trimMaxY - trimMinY + 1) : targetH;
+
+        await emitLog(
+          'Rasterizer',
+          `Trimmed transparent borders across all ${totalFrames} frames: ${targetW}x${targetH} -> ${outWidth}x${outHeight} (ImageMagick union trim)`,
+          undefined,
+          'info'
+        );
+
+        const needTrimDisplay = outWidth > 1024 || outHeight > 1024;
+        const trimDispScale = needTrimDisplay ? Math.min(768 / outWidth, 768 / outHeight) : 1;
+        const trimDispW = Math.max(1, Math.round(outWidth * trimDispScale));
+        const trimDispH = Math.max(1, Math.round(outHeight * trimDispScale));
+        const trimPreviewStream = needTrimDisplay
+          ? (supportsNativeDeflate() ? new ApngStreamEncoder(trimDispW, trimDispH, delayMs) : new GifStreamEncoder(trimDispW, trimDispH, delayMs))
+          : null;
+        const trimPreviewReusable = trimPreviewStream instanceof ApngStreamEncoder ? new Uint8Array(trimDispW * trimDispH * 4) : undefined;
+
+        const useTrimApngStream = animFormat === 'apng' && supportsNativeDeflate();
+        const trimApngStream = useTrimApngStream ? new ApngStreamEncoder(outWidth, outHeight, delayMs) : null;
+        const trimGifStream = animFormat === 'gif' ? new GifStreamEncoder(outWidth, outHeight, delayMs) : null;
+        const rollingBuf = trimApngStream ? new Uint8Array(outWidth * outHeight * 4) : null;
+        const fallbackFrames: Uint8Array[] = (trimApngStream || trimGifStream) ? [] : new Array(totalFrames);
+
+        await emitProgress(78, `Encoding trimmed ${outWidth}x${outHeight} ${animFormat.toUpperCase()}`);
+        for (let i = 0; i < totalFrames; i++) {
+          const tight = tightCrops[i];
+          const frameBuf = rollingBuf || new Uint8Array(outWidth * outHeight * 4);
+          blitTightCrop(tight, originX, originY, frameBuf, outWidth, outHeight);
+          const cropRoi: PixelRoi = tight.w > 0 && tight.h > 0
+            ? { x: tight.x - originX, y: tight.y - originY, w: tight.w, h: tight.h }
+            : { x: 0, y: 0, w: 0, h: 0 };
+
+          if (i === 0) {
+            if (outWidth <= 1024 && outHeight <= 1024) {
+              firstFrameRgba = frameBuf.slice();
+              staticDisplayW = outWidth;
+              staticDisplayH = outHeight;
+              firstDisplayRgba = firstFrameRgba;
+            } else {
+              staticDisplayW = trimDispW;
+              staticDisplayH = trimDispH;
+              firstDisplayRgba = downsampleRgbaForPreview(frameBuf, outWidth, outHeight, trimDispW, trimDispH);
+            }
+          }
+
+          if (trimPreviewStream) {
+            const pFrame = downsampleRgbaForPreview(frameBuf, outWidth, outHeight, trimDispW, trimDispH, trimPreviewReusable);
+            if (trimPreviewStream instanceof ApngStreamEncoder) {
+              await trimPreviewStream.pushFrame(pFrame);
+            } else {
+              await trimPreviewStream.pushFrame(pFrame, trimPreviewReusable === undefined);
+            }
+          }
+
+          // Release retained tight crop buffer eagerly as we encode
+          tight.crop = new Uint8Array(0);
+
+          if (trimApngStream) {
+            await trimApngStream.pushFrame(frameBuf, cropRoi);
+          } else if (trimGifStream) {
+            await trimGifStream.pushFrame(frameBuf, true);
+          } else {
+            fallbackFrames[i] = frameBuf;
+          }
+
+          const n = performance.now();
+          if (n - lastUiUpdate >= 200) {
+            onProgress?.(78 + Math.round((i / totalFrames) * 14), `Compressing trimmed frame ${i + 1}/${totalFrames}`);
+            await yieldToMain();
+            lastUiUpdate = performance.now();
+          }
+        }
+
+        if (trimApngStream) {
+          await emitProgress(92, 'Finishing 32-bit Lossless APNG stream');
+          const encoded = await trimApngStream.finish(emitFinishProgress('Finalizing APNG'));
+          fileByteLength = encoded.bytes.byteLength;
+          animDataUrl = encoded.dataUrl;
+        } else if (trimGifStream) {
+          await emitProgress(92, 'Finalizing GIF stream');
+          const encoded = await trimGifStream.finish(emitFinishProgress('Finalizing GIF'));
+          fileByteLength = encoded.bytes.byteLength;
+          animDataUrl = encoded.dataUrl;
+        } else {
+          await emitProgress(92, 'Encoding 32-bit Lossless Animated PNG (APNG)');
+          const encoded = await encodeApngFrames(fallbackFrames, outWidth, outHeight, delayMs);
+          fileByteLength = encoded.bytes.byteLength;
+          animDataUrl = encoded.dataUrl;
+        }
+
+        if (trimPreviewStream) {
+          await emitProgress(99, 'Finalizing lightweight viewport preview');
+          const prevEncoded = await trimPreviewStream.finish();
+          displayDataUrl = prevEncoded.dataUrl;
+        }
+      } else if (apngStream) {
         await emitProgress(92, 'Finishing 32-bit Lossless APNG stream');
         const encoded = await apngStream.finish(emitFinishProgress('Finalizing APNG'));
         fileByteLength = encoded.bytes.byteLength;
@@ -652,15 +811,21 @@ export class RenderPipeline {
         animDataUrl = encoded.dataUrl;
       } else if (animFormat === 'gif') {
         await emitProgress(92, 'Quantizing RGB444 palette & encoding GIF');
-        const encoded = await encodeGifFrames(finalFrames, outWidth, outHeight, delayMs);
+        const encoded = await encodeGifFrames(allFramesRgba, outWidth, outHeight, delayMs);
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
       } else {
         await emitProgress(92, 'Encoding 32-bit Lossless Animated PNG (APNG)');
         await yieldToMain();
-        const encoded = await encodeApngFrames(finalFrames, outWidth, outHeight, delayMs);
+        const encoded = await encodeApngFrames(allFramesRgba, outWidth, outHeight, delayMs);
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
+      }
+
+      if (previewStream) {
+        await emitProgress(99, 'Finalizing lightweight viewport preview');
+        const prevEncoded = await previewStream.finish();
+        displayDataUrl = prevEncoded.dataUrl;
       }
       const encMs = performance.now() - tEncStart;
 
@@ -674,7 +839,7 @@ export class RenderPipeline {
       );
 
       return {
-        rgba: firstFrameRgba || finalFrames[0] || new Uint8Array(outWidth * outHeight * 4),
+        rgba: firstFrameRgba || firstDisplayRgba || new Uint8Array(outWidth * outHeight * 4),
         width: outWidth,
         height: outHeight,
         renderTimeMs,
@@ -682,6 +847,10 @@ export class RenderPipeline {
         isAnimated: true,
         animFormat,
         dataUrl: animDataUrl,
+        displayDataUrl,
+        staticPreviewRgba: firstDisplayRgba || undefined,
+        staticPreviewWidth: staticDisplayW || undefined,
+        staticPreviewHeight: staticDisplayH || undefined,
         frameCount: totalFrames,
       };
     }
