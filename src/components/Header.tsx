@@ -1,5 +1,5 @@
-import React, { useRef } from 'react';
-import { Download, Upload, Play, Image as ImageIcon, Save, RefreshCw, PanelLeft } from 'lucide-react';
+import React from 'react';
+import { Download, Play, Film, Image as ImageIcon, Save, RefreshCw, PanelLeft } from 'lucide-react';
 import { DecodedTexture } from '../engine/unityBundle';
 import { AnimFormat } from '../engine/types';
 import { formatFileSize } from '../engine/animEncoder';
@@ -9,6 +9,7 @@ interface HeaderProps {
   setNpId: (id: string) => void;
   isLoading: boolean;
   isRendering: boolean;
+  isRenderingSequence: boolean;
   progressPercent: number;
   stageName: string;
   hasBundle: boolean;
@@ -24,7 +25,6 @@ interface HeaderProps {
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
   onDownloadAndLoad: () => void;
-  onLoadLocalFile: (file: File) => void;
   onRender: (isFastPreviewOnly?: boolean) => void;
   onRenderSequence?: () => void;
   onSavePng: () => void;
@@ -35,6 +35,8 @@ export const Header: React.FC<HeaderProps> = ({
   setNpId,
   isLoading,
   isRendering,
+  isRenderingSequence,
+  stageName,
   progressPercent,
   hasBundle,
   hasRenderedImage,
@@ -49,12 +51,10 @@ export const Header: React.FC<HeaderProps> = ({
   isSidebarOpen,
   onToggleSidebar,
   onDownloadAndLoad,
-  onLoadLocalFile,
   onRender,
+  onRenderSequence,
   onSavePng,
 }) => {
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
   return (
     <header className="h-12 bg-[#120e14] border-b border-[#251829] px-4 flex items-center justify-between select-none relative z-50">
       {/* Left: Sidebar toggle & simple app name */}
@@ -98,42 +98,22 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             onClick={onDownloadAndLoad}
             disabled={isLoading || isRendering || !npId}
-            className="flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white text-xs font-medium transition-colors"
+            className="group flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white text-xs font-medium transition-colors"
             title="Download directly from AtlasAcademy CDN"
           >
             {isLoading ? (
               <RefreshCw className="w-3 h-3 animate-spin" />
             ) : (
-              <Download className="w-3 h-3" />
+              <Download className="group-hover:rotate-12 group-focus-visible:rotate-12 transition-transform w-3 h-3" />
             )}
             <span>{isLoading ? 'Fetching...' : 'Download'}</span>
           </button>
         </div>
 
-        {/* Local File Fallback */}
-        <input
-          type="file"
-          ref={fileInputRef}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onLoadLocalFile(f);
-          }}
-          className="hidden"
-        />
-        <button
-          onClick={() => fileInputRef.current?.click()}
-          disabled={isLoading || isRendering}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-gray-300 text-xs font-medium transition-colors"
-          title="Load local decrypted bundle file"
-        >
-          <Upload className="w-3.5 h-3.5 text-gray-400" />
-          <span className="hidden sm:inline">Local File</span>
-        </button>
-
         {/* Bundle Images Dropdown (hidden until a file is downloaded/loaded) */}
         {hasBundle && bundleImages && bundleImages.length > 0 && (
-          <div className="relative flex items-center">
-            <ImageIcon className="w-3.5 h-3.5 text-rose-400 absolute left-2.5 pointer-events-none" />
+          <div className="group relative flex items-center">
+            <ImageIcon className="group-hover:rotate-12 group-focus-within:rotate-12 transition-transform w-3.5 h-3.5 text-rose-400 absolute left-2.5 pointer-events-none" />
             <select
               value={selectedImageName || ''}
               onChange={(e) => {
@@ -171,31 +151,30 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right: Actions */}
       <div className="flex items-center gap-2">
-        {/* Render Whole NP Sequence button
         <button
           onClick={onRenderSequence}
-          disabled={!hasBundle || isLoading || isRendering}
-          className="flex items-center gap-1.5 px-3 py-1 rounded bg-gradient-to-r from-amber-600 via-rose-600 to-purple-600 hover:from-amber-500 hover:via-rose-500 hover:to-purple-500 text-white text-xs font-semibold transition-all disabled:opacity-40 shadow-sm"
-          title="Render the entire choreographed NP sequence (intro flash, fox spirit mount, camera zoom into face, tentacles assault VFX)"
+          disabled={!onRenderSequence || !hasBundle || isLoading || isRendering}
+          className="group flex items-center gap-1.5 px-3 py-1 rounded bg-gradient-to-r from-amber-600 via-rose-600 to-purple-600 hover:from-amber-500 hover:via-rose-500 hover:to-purple-500 text-white text-xs font-semibold transition-all disabled:opacity-40 shadow-sm"
+          title={isRenderingSequence ? stageName : "Render the loaded NP sequence using the selected animation format"}
         >
-          <Film className="w-3.5 h-3.5" />
-          <span>Render Full NP</span>
-        </button> */}
+          <Film className="group-hover:rotate-12 group-focus-visible:rotate-12 transition-transform w-3.5 h-3.5" />
+          <span>NP Sequence{isRenderingSequence && ` ${progressPercent}%`}</span>
+        </button>
 
         <button
           onClick={() => onRender(true)}
           disabled={!hasBundle || isLoading || isRendering}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-rose-300 text-xs font-medium transition-colors disabled:opacity-40"
+          className="group flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-rose-300 text-xs font-medium transition-colors disabled:opacity-40"
           title="Instant 256px fast-preview"
         >
-          <ImageIcon className="w-3.5 h-3.5 text-rose-400" />
+          <ImageIcon className="group-hover:rotate-12 group-focus-visible:rotate-12 transition-transform w-3.5 h-3.5 text-rose-400" />
           <span>Fast Preview</span>
         </button>
 
         <button
           onClick={() => onRender(false)}
           disabled={!hasBundle || isLoading || isRendering}
-          className="flex items-center gap-1.5 px-3 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-medium transition-colors disabled:opacity-40 shadow-sm"
+          className="group flex items-center gap-1.5 px-3 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-xs font-medium transition-colors disabled:opacity-40 shadow-sm"
           title={
             isGifRange
               ? animFormat === 'webp'
@@ -204,13 +183,13 @@ export const Header: React.FC<HeaderProps> = ({
               : 'Render still image'
           }
         >
-          {isRendering ? (
+          {isRendering && !isRenderingSequence ? (
             <RefreshCw className="w-3.5 h-3.5 animate-spin" />
           ) : (
-            <Play className="w-3 h-3 fill-current" />
+            <Play className="group-hover:rotate-12 group-focus-visible:rotate-12 transition-transform w-3 h-3 fill-current" />
           )}
           <span>
-            {isRendering
+            {isRendering && !isRenderingSequence
               ? 'Rendering...'
               : isGifRange
               ? `Render ${animFormat === 'webp' ? 'WEBP' : 'APNG'} (${frameCount}f)`
@@ -231,7 +210,7 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               onClick={onSavePng}
               disabled={!hasRenderedImage}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-emerald-400 text-xs font-medium transition-colors disabled:opacity-30"
+              className="group flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#1a111e] hover:bg-[#231728] border border-[#2d1b33] text-emerald-400 text-xs font-medium transition-colors disabled:opacity-30"
               title={
                 selectedImageName || !renderedAnimFormat
                   ? `Export PNG to disk${sizeSuffix}`
@@ -240,7 +219,7 @@ export const Header: React.FC<HeaderProps> = ({
                   : `Export Animated PNG to disk${sizeSuffix}`
               }
             >
-              <Save className="w-3.5 h-3.5" />
+              <Save className="group-hover:rotate-12 group-focus-visible:rotate-12 transition-transform w-3.5 h-3.5" />
               <span>{saveLabel}{sizeSuffix}</span>
             </button>
           );

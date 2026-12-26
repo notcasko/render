@@ -4,6 +4,11 @@ import { yieldToMain } from './rasterizer';
 import { encodeSingleWebpFrame, ensureWebpEncoderReady } from './webpWorker';
 export { ensureWebpEncoderReady };
 
+// Round cumulative timestamps so fractional frame periods do not drift over a long sequence.
+function frameDelay(index: number, period: number): number {
+  return Math.round((index + 1) * period) - Math.round(index * period);
+}
+
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunks: string[] = [];
   const len = bytes.byteLength;
@@ -179,6 +184,67 @@ interface AnimFrameRect {
   blend: number;
 }
 
+interface FramePatch extends AnimFrameRect {
+  start: number;
+  length: number;
+  idatCrc?: number;
+  alpha?: boolean;
+}
+
+export interface AnimationSource {
+  blob: Blob;
+  patches: FramePatch[];
+  period: number;
+}
+
+interface EncodedAnimation {
+  bytes: Uint8Array;
+  dataUrl: string;
+  playback?: AnimationSource;
+}
+
+// Keep offsets into the download Blob, never another copy of the animation.
+function animatedResult(bytes: Uint8Array<ArrayBuffer>, type: string, patches: FramePatch[], period: number): EncodedAnimation {
+  const blob = new Blob([bytes], { type });
+  return { bytes, dataUrl: URL.createObjectURL(blob), playback: { blob, patches, period } };
+}
+
+// Wrap just one compressed dirty rectangle for the browser's still-image
+// decoder. This also works where WebCodecs ImageDecoder isn't available.
+export function patchBlob({ blob, patches }: AnimationSource, index: number): Blob {
+  const { start, length, nw, nh, alpha, idatCrc } = patches[index];
+  const payload = blob.slice(start, start + length);
+  if (blob.type === 'image/webp') {
+    const header = new Uint8Array(alpha ? 30 : 12);
+    const dv = new DataView(header.buffer);
+    writeFourCC(header, 0, 'RIFF');
+    dv.setUint32(4, header.length + length - 8, true);
+    writeFourCC(header, 8, 'WEBP');
+    if (alpha) {
+      writeFourCC(header, 12, 'VP8X');
+      dv.setUint32(16, 10, true);
+      header[20] = 0x10;
+      writeUint24LE(header, 24, nw - 1);
+      writeUint24LE(header, 27, nh - 1);
+    }
+    return new Blob([header, payload], { type: blob.type });
+  }
+  const header = new Uint8Array(41);
+  const dv = new DataView(header.buffer);
+  header.set([137, 80, 78, 71, 13, 10, 26, 10]);
+  dv.setUint32(8, 13);
+  writeFourCC(header, 12, 'IHDR');
+  dv.setUint32(16, nw);
+  dv.setUint32(20, nh);
+  header.set([8, 6], 24);
+  dv.setUint32(29, crc32Range(header, 12, 17));
+  dv.setUint32(33, length);
+  writeFourCC(header, 37, 'IDAT');
+  const checksum = new DataView(new ArrayBuffer(4));
+  checksum.setUint32(0, idatCrc!);
+  return new Blob([header, payload, checksum, blob.slice(-12)], { type: blob.type });
+}
+
 function computeRoiScanWindow(
   idx: number,
   w: number,
@@ -317,15 +383,23 @@ function extractWebpBitstreamChunks(singleWebp: Uint8Array): Uint8Array {
     if (pos + 8 + chunkLen > singleWebp.byteLength) break;
 
     if (tag === 'ALPH' || tag === 'VP8 ' || tag === 'VP8L') {
-      const part = new Uint8Array(paddedChunkSpan);
-      part.set(singleWebp.subarray(pos, pos + 8 + chunkLen), 0);
-      slices.push(part);
+      const part = singleWebp.subarray(pos, pos + paddedChunkSpan);
+      if (part.length === paddedChunkSpan) slices.push(part);
+      else {
+        const padded = new Uint8Array(paddedChunkSpan);
+        padded.set(part);
+        slices.push(padded);
+      }
       totalEvenLen += paddedChunkSpan;
     }
     pos += paddedChunkSpan;
   }
 
-  if (slices.length === 1) return slices[0];
+  if (slices.length && slices[0].byteOffset + totalEvenLen ===
+      slices[slices.length - 1].byteOffset + slices[slices.length - 1].byteLength &&
+      slices.every(part => part.buffer === singleWebp.buffer)) {
+    return new Uint8Array(singleWebp.buffer, slices[0].byteOffset, totalEvenLen);
+  }
   const out = new Uint8Array(totalEvenLen);
   let off = 0;
   for (let i = 0; i < slices.length; i++) {
@@ -361,7 +435,7 @@ export class WebpStreamEncoder {
   constructor(width: number, height: number, delayMs: number, options?: WebpEncodeOptions) {
     this.width = width;
     this.height = height;
-    this.delayMs = Math.min(0xffffff, Math.max(0, Math.round(delayMs)));
+    this.delayMs = Math.min(0xffffff, Math.max(0, delayMs));
     this.lossless = options?.lossless ?? true;
     this.quality = options?.quality ?? 95;
     this.workerPool = getWebpWorkerPool();
@@ -391,6 +465,9 @@ export class WebpStreamEncoder {
 
   public async pushFrame(rgba: Uint8Array, roiHint?: PixelRoi): Promise<void> {
     const idx = this.frameIndex++;
+    // A 4096-wide NP frame alone occupies 29–36 MiB. Bound active jobs
+    // as well as queued jobs before allocating another full-size copy.
+    if (this.width * this.height >= 6_000_000 && idx >= 2) await this.jobs[idx - 2];
     const w = this.width;
     const h = this.height;
     const cur32 = new Uint32Array(rgba.buffer, rgba.byteOffset, w * h);
@@ -457,7 +534,7 @@ export class WebpStreamEncoder {
 
   public async finish(
     onProgress?: (completed: number, total: number) => void
-  ): Promise<{ bytes: Uint8Array; dataUrl: string }> {
+  ): Promise<EncodedAnimation> {
     const totalFrames = this.jobs.length;
     if (onProgress) {
       let doneCount = 0;
@@ -490,6 +567,9 @@ export class WebpStreamEncoder {
       totalSize += 8 + 16 + payload.byteLength;
     }
 
+    if (totalSize > 0xffffffff) {
+      throw new Error('WebP exceeds the 4 GiB format limit. Choose a shorter frame range or a smaller resolution.');
+    }
     const out = new Uint8Array(totalSize);
     const dv = new DataView(out.buffer);
     let off = 0;
@@ -513,6 +593,7 @@ export class WebpStreamEncoder {
     dv.setUint32(off + 4, 6, true);
     off += 14;
 
+    const patches: FramePatch[] = [];
     // ANMF chunks
     for (let i = 0; i < totalFrames; i++) {
       const r = this.rects[i];
@@ -525,17 +606,15 @@ export class WebpStreamEncoder {
       writeUint24LE(out, p + 3, r.ny >> 1);
       writeUint24LE(out, p + 6, r.nw - 1);
       writeUint24LE(out, p + 9, r.nh - 1);
-      writeUint24LE(out, p + 12, this.delayMs);
+      writeUint24LE(out, p + 12, frameDelay(i, this.delayMs));
       // Bit 0 (disposal): 0 = Do not dispose; Bit 1 (blending): 0 = OVER alpha-blend, 1 (0x02) = Do NOT blend
       out[p + 15] = r.blend === 1 ? 0x00 : 0x02;
+      patches.push({ ...r, start: p + 16, length: payload.length, alpha: payload[0] === 0x41 /* ALPH */ });
       out.set(payload, p + 16);
       off += 8 + anmfLen;
     }
 
-    return {
-      bytes: out,
-      dataUrl: bytesToMediaUrl(out, 'image/webp'),
-    };
+    return animatedResult(out, 'image/webp', patches, this.delayMs);
   }
 }
 
@@ -546,7 +625,7 @@ export async function encodeWebpFrames(
   delayMs: number,
   options?: WebpEncodeOptions,
   onFrameEncoded?: (completed: number, total: number) => void
-): Promise<{ bytes: Uint8Array; dataUrl: string }> {
+): Promise<EncodedAnimation> {
   const stream = new WebpStreamEncoder(width, height, delayMs, options);
   for (let i = 0; i < frames.length; i++) {
     await stream.pushFrame(frames[i]);
@@ -570,8 +649,8 @@ const PNG_CRC_TABLE = (() => {
   return t;
 })();
 
-function crc32Range(buf: Uint8Array, start: number, len: number): number {
-  let c = 0xffffffff;
+function crc32Range(buf: Uint8Array, start: number, len: number, previous = 0): number {
+  let c = previous ^ 0xffffffff;
   const end = start + len;
   for (let i = start; i < end; i++) {
     c = PNG_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
@@ -975,7 +1054,7 @@ export class ApngStreamEncoder {
   constructor(width: number, height: number, delayMs: number) {
     this.width = width;
     this.height = height;
-    this.delayMs = Math.min(65535, Math.max(0, Math.round(delayMs)));
+    this.delayMs = Math.min(65535, Math.max(0, delayMs));
     this.workerPool = getApngWorkerPool();
     this.prev32 = new Uint32Array(width * height);
   }
@@ -1006,6 +1085,9 @@ export class ApngStreamEncoder {
    */
   public async pushFrame(rgba: Uint8Array, roiHint?: PixelRoi): Promise<void> {
     const idx = this.frameIndex++;
+    // A 4096-wide NP frame alone occupies 29–36 MiB. Bound active jobs
+    // as well as queued jobs before allocating another full-size copy.
+    if (this.width * this.height >= 6_000_000 && idx >= 2) await this.jobs[idx - 2];
     const w = this.width;
     const h = this.height;
     const cur32 = new Uint32Array(rgba.buffer, rgba.byteOffset, w * h);
@@ -1060,7 +1142,7 @@ export class ApngStreamEncoder {
 
   public async finish(
     onProgress?: (completed: number, total: number) => void
-  ): Promise<{ bytes: Uint8Array; dataUrl: string }> {
+  ): Promise<EncodedAnimation> {
     const totalFrames = this.jobs.length;
     if (onProgress) {
       let doneCount = 0;
@@ -1122,6 +1204,8 @@ export class ApngStreamEncoder {
       });
     }
 
+    const patches: FramePatch[] = [];
+    const idat = crc32Range(Uint8Array.of(73, 68, 65, 84), 0, 4);
     let seq = 0;
     for (let i = 0; i < totalFrames; i++) {
       const r = this.rects[i];
@@ -1132,13 +1216,15 @@ export class ApngStreamEncoder {
           dv.setUint32(p + 8, r.nh);
           dv.setUint32(p + 12, r.nx);
           dv.setUint32(p + 16, r.ny);
-          dv.setUint16(p + 20, this.delayMs);
+          dv.setUint16(p + 20, frameDelay(i, this.delayMs));
           dv.setUint16(p + 22, 1000);
           out[p + 24] = 0;
           out[p + 25] = r.blend;
         });
       }
       const cd = this.compressed[i];
+      patches.push({ ...r, start: off + (i === 0 ? 8 : 12), length: cd.length,
+        idatCrc: crc32Range(cd, 0, cd.length, idat) });
       writeChunk(i === 0 ? 'IDAT' : 'fdAT', cd.byteLength + (i === 0 ? 0 : 4), (p) => {
         if (i === 0) {
           out.set(cd, p);
@@ -1150,10 +1236,7 @@ export class ApngStreamEncoder {
     }
     writeChunk('IEND', 0, () => {});
 
-    return {
-      bytes: out,
-      dataUrl: bytesToMediaUrl(out, 'image/png'),
-    };
+    return animatedResult(out, 'image/png', patches, this.delayMs);
   }
 }
 
@@ -1163,7 +1246,7 @@ export async function encodeApngFrames(
   height: number,
   delayMs: number,
   onFrameEncoded?: (completed: number, total: number) => void
-): Promise<{ bytes: Uint8Array; dataUrl: string }> {
+): Promise<EncodedAnimation> {
   if (supportsNativeDeflate()) {
     const encoder = new ApngStreamEncoder(width, height, delayMs);
     for (let i = 0; i < frames.length; i++) {
@@ -1180,7 +1263,7 @@ export async function encodeApngFrames(
     copy.set(f);
     return copy.buffer;
   });
-  const delays = new Array(frames.length).fill(delayMs);
+  const delays = frames.map((_, i) => frameDelay(i, delayMs));
   const apngBuffer = UPNG.encode(bufs, width, height, 0, delays);
   const bytes = new Uint8Array(apngBuffer);
   return {

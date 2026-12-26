@@ -38,6 +38,9 @@ export interface RenderSettings {
   animFormat?: AnimFormat;
   webpLossless?: boolean;
   webpQuality?: number;
+  npPlayback?: import('./sequenceTiming').NpPlayback;
+  npWidescreen?: boolean;
+  npOpening?: 'white' | 'transparent';
 }
 
 export interface SelectionOptions {
@@ -142,6 +145,10 @@ export interface PartMeta {
 }
 
 export interface RenderBatch {
+  entryIndex?: number;
+  firstTriangle?: number;
+  materialPid?: bigint;
+  sortingOrder?: number;
   tris: Tri[];
   texRgba: Uint8Array;
   texWidth: number;
@@ -156,6 +163,11 @@ export type AnimPose = Map<string, {
 }>;
 
 export interface RenderHistoryItem {
+  playback?: import('./animEncoder').AnimationSource;
+  npFrames?: number[];
+  sequenceCuts?: string[];
+  npPlayback?: RenderSettings['npPlayback'];
+  npWidescreen?: boolean;
   id: string;
   timestamp: string;
   npId: string;

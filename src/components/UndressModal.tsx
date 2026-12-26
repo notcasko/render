@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Scissors, X, Eye, EyeOff, Search, RotateCcw, Play, Check } from 'lucide-react';
-import { TextureIsland } from '../engine/textureIslands';
+import { Scissors, X, EyeOff, Search, RotateCcw, Play, Check } from 'lucide-react';
+import { changePartVisibility, matchingParts, type TextureIsland } from '../engine/textureIslands';
 
 interface UndressModalProps {
   isOpen: boolean;
   onClose: () => void;
   islands: TextureIsland[];
-  excludedIslandIds: string[];
+  excludedIslandIds?: string[];
+  isSequence: boolean;
   onApplyAndRender: (newExcludedIds: string[]) => void;
   isRendering?: boolean;
 }
@@ -16,22 +17,32 @@ export const UndressModal: React.FC<UndressModalProps> = ({
   onClose,
   islands,
   excludedIslandIds,
+  isSequence,
   onApplyAndRender,
   isRendering = false,
 }) => {
   const [tempExcluded, setTempExcluded] = useState<Set<string>>(new Set(excludedIslandIds));
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState(() => {
+    try { return sessionStorage.getItem('texturePartsQuery') ?? ''; }
+    catch { return ''; }
+  });
+  const [texture, setTexture] = useState<string | null>(null);
+  useEffect(() => {
+    try { sessionStorage.setItem('texturePartsQuery', searchQuery); }
+    catch { /* The component still retains the query if storage is blocked. */ }
+  }, [searchQuery]);
   const [filterMode, setFilterMode] = useState<'all' | 'visible' | 'hidden'>('all');
   const modalContentRef = useRef<HTMLDivElement>(null);
 
   // Sync temp state whenever modal is opened
   useEffect(() => {
     if (isOpen) {
-      setTempExcluded(new Set(excludedIslandIds));
-      setSearchQuery('');
+      const ids = new Set(islands.map(part => part.id));
+      setTempExcluded(new Set(excludedIslandIds?.filter(id => ids.has(id))));
+      setTexture(prev => islands.some(part => part.textureName === prev) ? prev : null);
       setFilterMode('all');
     }
-  }, [isOpen, excludedIslandIds]);
+  }, [isOpen, excludedIslandIds, islands]);
 
   // Handle Escape key to close
   useEffect(() => {
@@ -56,55 +67,22 @@ export const UndressModal: React.FC<UndressModalProps> = ({
     });
   };
 
-  const showAll = () => {
-    setTempExcluded(new Set());
+  const textures = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { textureName } of islands) counts.set(textureName, (counts.get(textureName) ?? 0) + 1);
+    return [...counts].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [islands]);
+  const matches = useMemo(() => matchingParts(islands, texture, searchQuery), [islands, texture, searchQuery]);
+  const hiddenCount = matches.filter(part => tempExcluded.has(part.id)).length;
+  const filteredIslands = matches.filter(part =>
+    filterMode === 'all' || tempExcluded.has(part.id) === (filterMode === 'hidden')
+  );
+  const changeFiltered = (action: 'show' | 'hide' | 'invert') => {
+    setTempExcluded(prev => changePartVisibility(prev, filteredIslands, action));
   };
-
-  const hideAllFiltered = () => {
-    setTempExcluded((prev) => {
-      const next = new Set(prev);
-      for (const isl of filteredIslands) {
-        next.add(isl.id);
-      }
-      return next;
-    });
-  };
-
-  const invertSelection = () => {
-    setTempExcluded((prev) => {
-      const next = new Set<string>();
-      for (const isl of islands) {
-        if (!prev.has(isl.id)) {
-          next.add(isl.id);
-        }
-      }
-      return next;
-    });
-  };
-
-  const filteredIslands = useMemo(() => {
-    let list = islands;
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter(
-        (isl) =>
-          isl.internalName.toLowerCase().includes(q) ||
-          isl.rawBoneName.toLowerCase().includes(q) ||
-          isl.textureName.toLowerCase().includes(q)
-      );
-    }
-    if (filterMode === 'hidden') {
-      list = list.filter((isl) => tempExcluded.has(isl.id));
-    } else if (filterMode === 'visible') {
-      list = list.filter((isl) => !tempExcluded.has(isl.id));
-    }
-    return list;
-  }, [islands, searchQuery, filterMode, tempExcluded]);
 
   if (!isOpen) return null;
-
   const totalHidden = tempExcluded.size;
-  const totalVisible = islands.length - totalHidden;
 
   const handleRender = () => {
     onApplyAndRender(Array.from(tempExcluded));
@@ -121,6 +99,9 @@ export const UndressModal: React.FC<UndressModalProps> = ({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={isSequence ? 'NP Sequence / Cut Layers' : 'Undress / Cut Layers'}
         ref={modalContentRef}
         className="w-full max-w-5xl bg-[#120d15] border border-[#3b2440] rounded-xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden text-gray-200"
       >
@@ -133,10 +114,10 @@ export const UndressModal: React.FC<UndressModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-semibold text-gray-100 font-mono tracking-wide">
-                  Undress / Texture Parts
+                  {isSequence ? 'NP Sequence / Cut Layers' : 'Undress / Cut Layers'}
                 </h3>
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-[#231528] border border-[#3d2245] text-gray-300">
-                  {islands.length} parts
+                  {islands.length} layers
                 </span>
                 {totalHidden > 0 && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold bg-red-950 border border-red-700 text-red-200">
@@ -145,7 +126,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-gray-400">
-                Click any texture sprite to toggle visibility. Cuts dresses, shields, weapons, glasses or foreground occluders.
+                Choose a texture and click a part to toggle it. Bulk actions affect only the results shown.
               </p>
             </div>
           </div>
@@ -160,6 +141,24 @@ export const UndressModal: React.FC<UndressModalProps> = ({
         </div>
 
         {/* Toolbar: Search, Filters, Quick Actions */}
+        <div role="group" aria-label="Textures" className="flex flex-wrap gap-1.5 px-3 py-2 border-b border-[#301c35] max-h-28 overflow-y-auto shrink-0">
+          {[[null, islands.length] as const, ...textures].map(([name, count]) => (
+            <button
+              type="button"
+              key={name ?? '__all__'}
+              aria-pressed={texture === name}
+              onClick={() => setTexture(name)}
+              className={`rounded px-2.5 py-1 text-[11px] font-mono border transition-colors ${
+                texture === name
+                  ? 'bg-rose-950 text-rose-200 border-rose-600'
+                  : 'bg-[#1c1220] border-[#382140] text-gray-400 hover:text-gray-100'
+              }`}
+            >
+              {name ?? 'All textures'} ({count})
+            </button>
+          ))}
+        </div>
+
         <div className="p-3 bg-[#150e18] border-b border-[#26152a] flex flex-wrap items-center justify-between gap-2.5 text-xs">
           {/* Left: Search input */}
           <div className="flex items-center bg-[#0d0910] border border-[#301c35] rounded px-2.5 py-1 gap-2 focus-within:border-rose-500 w-64 transition-colors">
@@ -168,11 +167,12 @@ export const UndressModal: React.FC<UndressModalProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter by name (dress, hair, umbrella)..."
+              aria-label="Search texture layers"
+              placeholder="Search layers, particles, textures…"
               className="w-full bg-transparent text-xs text-gray-200 outline-none placeholder:text-gray-600 font-mono"
             />
             {searchQuery && (
-              <button onClick={() => setSearchQuery('')} className="text-gray-500 hover:text-gray-300">
+              <button aria-label="Clear search" onClick={() => setSearchQuery('')} className="text-gray-500 hover:text-gray-300">
                 <X className="w-3 h-3" />
               </button>
             )}
@@ -188,7 +188,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                   : 'text-gray-400 hover:text-gray-200'
               }`}
             >
-              All ({islands.length})
+              All ({matches.length})
             </button>
             <button
               onClick={() => setFilterMode('visible')}
@@ -198,7 +198,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                   : 'text-gray-400 hover:text-gray-200'
               }`}
             >
-              Visible ({totalVisible})
+              Visible ({matches.length - hiddenCount})
             </button>
             <button
               onClick={() => setFilterMode('hidden')}
@@ -208,31 +208,33 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                   : 'text-gray-400 hover:text-gray-200'
               }`}
             >
-              Cut ({totalHidden})
+              Cut ({hiddenCount})
             </button>
           </div>
 
           {/* Right: Quick actions */}
           <div className="flex items-center gap-1.5 text-[11px]">
             <button
-              onClick={showAll}
-              disabled={totalHidden === 0}
+              onClick={() => changeFiltered('show')}
+              disabled={!hiddenCount || filterMode === 'visible'}
               className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#1c1220] hover:bg-[#28182d] border border-[#382140] text-gray-300 disabled:opacity-40 transition-colors"
-              title="Unhide all parts (Restore full model)"
+              title="Show the matching layers"
             >
               <RotateCcw className="w-3 h-3 text-rose-400" />
-              <span>Reset (Show All)</span>
+              <span>Show Filtered</span>
             </button>
             <button
-              onClick={invertSelection}
-              className="px-2.5 py-1 rounded bg-[#1c1220] hover:bg-[#28182d] border border-[#382140] text-gray-300 transition-colors"
-              title="Invert hidden / visible selection"
+              onClick={() => changeFiltered('invert')}
+              disabled={!filteredIslands.length}
+              className="px-2.5 py-1 rounded bg-[#1c1220] hover:bg-[#28182d] border border-[#382140] text-gray-300 disabled:opacity-40 transition-colors"
+              title="Invert the matching layers"
             >
               Invert
             </button>
             <button
-              onClick={hideAllFiltered}
-              className="px-2.5 py-1 rounded bg-red-950/60 hover:bg-red-900/80 border border-red-800/60 text-red-200 transition-colors"
+              onClick={() => changeFiltered('hide')}
+              disabled={matches.length === hiddenCount || filterMode === 'hidden'}
+              className="px-2.5 py-1 rounded bg-red-950/60 hover:bg-red-900/80 border border-red-800/60 text-red-200 disabled:opacity-40 transition-colors"
               title="Hide all currently filtered items"
             >
               Hide Filtered
@@ -241,10 +243,10 @@ export const UndressModal: React.FC<UndressModalProps> = ({
         </div>
 
         {/* Content: Compact Grid of Texture Islands */}
-        <div className="flex-1 overflow-y-auto p-3 max-h-[60vh] custom-scrollbar bg-[#0f0b12]">
+        <div key={JSON.stringify([texture, filterMode, searchQuery])} className="flex-1 overflow-y-auto p-3 max-h-[60vh] custom-scrollbar bg-[#0f0b12]">
           {filteredIslands.length === 0 ? (
             <div className="py-12 text-center text-gray-500 font-mono text-xs">
-              No texture parts matched the current filter.
+              No texture layers matched the current filter.
             </div>
           ) : (
             <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 gap-2">
@@ -252,7 +254,9 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                 const isExcluded = tempExcluded.has(island.id);
 
                 return (
-                  <div
+                  <button
+                    type="button"
+                    aria-pressed={isExcluded}
                     key={island.id}
                     onClick={() => toggleIsland(island.id)}
                     className={`group relative flex flex-col items-center rounded-lg border p-1.5 transition-all cursor-pointer text-center select-none ${
@@ -260,7 +264,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                         ? 'border-red-600/80 bg-red-950/30 text-red-300 shadow-sm'
                         : 'border-[#331f38] bg-[#17101b] hover:border-rose-500/70 hover:bg-[#231527] text-gray-200'
                     }`}
-                    title={`${island.internalName}\nBone: ${island.rawBoneName}\nTriangles: ${island.triCount}\nTexture: ${island.textureName}\nBox: (${island.box.x0}, ${island.box.y0}) to (${island.box.x1}, ${island.box.y1})`}
+                    title={`${island.internalName}\n${island.kind ? "Source" : "Bone"}: ${island.rawBoneName}\nTriangles: ${island.triCount}\nTexture: ${island.textureName}\nBox: (${island.box.x0}, ${island.box.y0}) to (${island.box.x1}, ${island.box.y1})`}
                   >
                     {/* Status Badge */}
                     <div
@@ -287,6 +291,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
 
                       {island.thumbnailUrl ? (
                         <img
+                          loading="lazy"
                           src={island.thumbnailUrl}
                           alt={island.internalName}
                           className={`max-h-full max-w-full object-contain relative z-1 transition-opacity ${
@@ -315,10 +320,10 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                         {island.internalName}
                       </div>
                       <div className="text-[9px] text-gray-500 font-mono">
-                        {island.triCount} tris
+                        {island.kind ?? `${island.triCount} tris`}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -333,7 +338,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
                 {totalHidden} part{totalHidden > 1 ? 's' : ''} cut out. Press Render to apply.
               </span>
             ) : (
-              <span>All parts visible.</span>
+              <span>All layers visible.</span>
             )}
           </div>
 
@@ -351,7 +356,7 @@ export const UndressModal: React.FC<UndressModalProps> = ({
               className="flex items-center gap-1.5 px-5 py-1.5 rounded bg-gradient-to-r from-rose-700 to-pink-600 hover:from-rose-600 hover:to-pink-500 text-white text-xs font-semibold shadow-md transition-all disabled:opacity-50 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-white" />
-              <span>{isRendering ? 'Rendering...' : 'Render'}</span>
+              <span>{isRendering ? 'Rendering...' : isSequence ? 'Render NP' : 'Render'}</span>
             </button>
           </div>
         </div>

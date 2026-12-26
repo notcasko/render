@@ -1,10 +1,12 @@
 import { AnimPose, ClipInfo, LogCallback, Quat, RenderEntry, Vec3 } from './types';
-import { crc32, fullPathOfTransform } from './unityBundle';
+import { crc32, fullPathOfTransform, TransformPaths } from './unityBundle';
 import {
   interpScalarChannel,
+  trs,
   sampleDenseRow,
   normalizeQuat,
   unityEulerZxyToQuat,
+  unityEulerXyzToQuat,
 } from './math';
 
 export function bindingSlotCount(binding: any): number {
@@ -30,6 +32,7 @@ export interface PreparedClipSampler {
   streamInitial: (number | null)[];
   streamTimes: Float64Array[];
   streamValues: Float64Array[];
+  streamCoefficients: Float64Array[];
   denseCount: number;
   denseFrameCount: number;
   denseSampleRate: number;
@@ -37,6 +40,7 @@ export interface PreparedClipSampler {
   denseSamples: Float64Array | null;
   constantData: Float64Array | number[];
   activeBindings: PreparedClipBinding[];
+  eulerOrder?: 'xyz' | 'zxy';
 }
 
 export function prepareClipSampler(
@@ -60,6 +64,7 @@ export function prepareClipSampler(
   const streamSlots = Math.min(streamedCount, totalSlots);
   const streamInitial: (number | null)[] = new Array(streamSlots).fill(null);
   const streamTimesRaw: number[][] = Array.from({ length: streamSlots }, () => []);
+  const coefficients: number[][] = Array.from({ length: streamSlots }, () => []);
   const streamValuesRaw: number[][] = Array.from({ length: streamSlots }, () => []);
 
   if (clipData.streamedClip?.data) {
@@ -76,9 +81,15 @@ export function prepareClipSampler(
         const coeff3 = view.getFloat32(offset + 16, true);
         offset += 20;
         if (index >= 0 && index < streamSlots) {
-          if (!Number.isFinite(time) || time < 0.0) {
+          if (time === Infinity) continue;
+          if (time < 0.0) {
             streamInitial[index] = coeff3;
           } else {
+            coefficients[index].push(
+              view.getFloat32(offset - 16, true),
+              view.getFloat32(offset - 12, true),
+              view.getFloat32(offset - 8, true),
+            );
             streamTimesRaw[index].push(time);
             streamValuesRaw[index].push(coeff3);
           }
@@ -104,8 +115,9 @@ export function prepareClipSampler(
   let cursor = 0;
   for (const binding of bindings) {
     const n = bindingSlotCount(binding);
-    const path = pathMap.get(Number(binding.path));
-    if (path && (binding.attribute === 1 || binding.attribute === 2 || binding.attribute === 3 || binding.attribute === 4)) {
+    // Unity hashes the Animation component's own transform as zero.
+    const path = binding.path === 0 && binding.typeID === 4 ? '' : pathMap.get(Number(binding.path));
+    if (path !== undefined && (binding.attribute === 1 || binding.attribute === 2 || binding.attribute === 3 || binding.attribute === 4)) {
       activeBindings.push({
         path,
         attribute: binding.attribute,
@@ -116,7 +128,7 @@ export function prepareClipSampler(
     cursor += n;
   }
 
-  return {
+  const sampler: PreparedClipSampler = {
     clipAsset,
     name: clipAsset.name,
     sampleRate,
@@ -126,6 +138,7 @@ export function prepareClipSampler(
     streamInitial,
     streamTimes,
     streamValues,
+    streamCoefficients: coefficients.map(arr => new Float64Array(arr)),
     denseCount,
     denseFrameCount,
     denseSampleRate,
@@ -134,27 +147,89 @@ export function prepareClipSampler(
     constantData,
     activeBindings,
   };
+  if (pathMap instanceof TransformPaths) {
+    sampler.eulerOrder = inferEulerOrder(sampler, pathMap);
+  }
+  return sampler;
 }
 
-export function samplePreparedPose(
-  sampler: PreparedClipSampler | null,
-  targetFrame: number | null = null,
-  targetTimeParam: number | null = null,
-  log?: LogCallback
-): AnimPose {
-  if (!sampler) return new Map();
-
-  let targetTime = 0.0;
-  if (targetTimeParam !== null) {
-    targetTime = targetTimeParam;
-    log?.('Animation', `Sampling clip "${sampler.name}" at time: ${targetTime.toFixed(4)}s`);
-  } else if (targetFrame !== null) {
-    targetTime = targetFrame / sampler.sampleRate;
-    log?.('Animation', `Sampling clip "${sampler.name}" at frame: ${targetFrame} (${targetTime.toFixed(4)}s)`);
-  } else {
-    log?.('Animation', `Sampling clip "${sampler.name}" at default frame 0 (0.000s)`);
+// A multi-axis key at the rest pose can distinguish imported XYZ from
+// Unity's default ZXY. Ignore ambiguous or missing keys. Require
+// corroboration from distinct transforms and no contrary evidence.
+function inferEulerOrder(sampler: PreparedClipSampler, paths: TransformPaths): 'xyz' | 'zxy' {
+  const keys = sampler.activeBindings.filter(b => b.attribute === 4);
+  if (keys.length < 2) return 'zxy';
+  const start = sampler.clipAsset.data.muscleClip.startTime ?? 0;
+  const { values, validMask } = sampleClipChannels(sampler, start);
+  const matches = new Set<string>();
+  const nearXyz = new Set<string>();
+  let nearZxy = false;
+  for (const { path, cursor: c } of keys) {
+    const rest = paths.rotations.get(path);
+    if (!rest || !validMask[c] || !validMask[c + 1] || !validMask[c + 2]) continue;
+    const alignment = (q: Quat) => Math.abs(
+      q[0] * rest[0] + q[1] * rest[1] + q[2] * rest[2] + q[3] * rest[3],
+    );
+    const x = alignment(unityEulerXyzToQuat(values[c], values[c + 1], values[c + 2]));
+    const z = alignment(unityEulerZxyToQuat(values[c], values[c + 1], values[c + 2]));
+    // Clips may start mid-motion. Count only joints within ~36° of bind
+    // under one order and more than ~49° away under the other.
+    if (x > 0.95 && z < 0.91) nearXyz.add(path);
+    if (z > 0.95 && x < 0.91) nearZxy = true;
+    const xyz = x > 1 - 1e-6;
+    const zxy = z > 1 - 1e-6;
+    if (xyz === zxy) continue;
+    if (zxy) return 'zxy';
+    matches.add(path);
   }
+  if (matches.size >= 2 || (!nearZxy && nearXyz.size >= 3)) return 'xyz';
+  return matchesWeaponMarkers(sampler, paths, start) ? 'xyz' : 'zxy';
+}
 
+// A weapon pivot and its independently animated effect marker can encode
+// the same shaft in two branches. Check the bind offset at two times when
+// the clip starts away from the rest pose. Only use identity parent chains.
+function matchesWeaponMarkers(sampler: PreparedClipSampler, paths: TransformPaths, start: number) {
+  const markers = sampler.activeBindings.filter(b => b.attribute === 1 && /(^|\/)en_weapon/i.test(b.path));
+  if (!markers.length) return false;
+  const animated = new Set(sampler.activeBindings.map(b => b.path));
+  for (const marker of markers) {
+    const parent = marker.path.slice(0, marker.path.lastIndexOf('/') + 1);
+    const rest = paths.positions.get(marker.path);
+    if (!rest) continue;
+    for (const bone of sampler.activeBindings) {
+      if (bone.attribute !== 4 || !bone.path.startsWith(parent)) continue;
+      // Older rigs put the pivot directly beside the marker.
+      const relative = bone.path.slice(parent.length);
+      if (relative.includes('/') && !relative.startsWith('joint_weapon')) continue;
+      const pivot = paths.positions.get(bone.path);
+      if (!pivot || Math.hypot(rest[0] - pivot[0], rest[2] - pivot[2]) > 1e-4) continue;
+      const length = rest[1] - pivot[1];
+      if (Math.abs(length) < 0.01) continue;
+      let branch = bone.path.slice(0, bone.path.lastIndexOf('/') + 1);
+      while (branch !== parent) {
+        const path = branch.slice(0, -1);
+        if (animated.has(path) || Math.hypot(...(paths.positions.get(path) ?? [1])) > 1e-5 ||
+            Math.abs(paths.rotations.get(path)?.[3] ?? 0) < 0.999999) break;
+        branch = path.slice(0, path.lastIndexOf('/') + 1);
+      }
+      if (branch !== parent) continue;
+      const error = (order: 'xyz' | 'zxy', t: number) => {
+        const pose = samplePreparedPose({ ...sampler, eulerOrder: order }, null, t);
+        const point = pose.get(marker.path)?.pos;
+        const joint = pose.get(bone.path);
+        if (!point || !joint?.rot || !joint.pos || Math.abs(joint.scale?.[1] ?? 1) < 0.01) return Infinity;
+        const m = trs(joint.pos, joint.rot, [1, 1, 1]);
+        return Math.hypot(...point.map((v, k) => v - m[k * 4 + 3] - length * m[k * 4 + 1]));
+      };
+      if ([start, start + 1 / sampler.sampleRate].every(t =>
+        error('xyz', t) < 0.001 && error('zxy', t) > 0.05)) return true;
+    }
+  }
+  return false;
+}
+
+export function sampleClipChannels(sampler: PreparedClipSampler, targetTime: number) {
   const values = new Float64Array(sampler.totalSlots);
   const validMask = new Uint8Array(sampler.totalSlots);
 
@@ -165,7 +240,8 @@ export function samplePreparedPose(
       sampler.streamTimes[idx],
       sampler.streamValues[idx],
       sampler.streamInitial[idx],
-      targetTime
+      targetTime,
+      sampler.streamCoefficients[idx]
     );
     if (val !== null && idx < sampler.totalSlots) {
       values[idx] = val;
@@ -208,6 +284,30 @@ export function samplePreparedPose(
     validMask[constantStart + i] = 1;
   }
 
+  return { values, validMask };
+}
+
+export function samplePreparedPose(
+  sampler: PreparedClipSampler | null,
+  targetFrame: number | null = null,
+  targetTimeParam: number | null = null,
+  log?: LogCallback
+): AnimPose {
+  if (!sampler) return new Map();
+
+  let targetTime = 0.0;
+  if (targetTimeParam !== null) {
+    targetTime = targetTimeParam;
+    log?.('Animation', `Sampling clip "${sampler.name}" at time: ${targetTime.toFixed(4)}s`);
+  } else if (targetFrame !== null) {
+    targetTime = targetFrame / sampler.sampleRate;
+    log?.('Animation', `Sampling clip "${sampler.name}" at frame: ${targetFrame} (${targetTime.toFixed(4)}s)`);
+  } else {
+    log?.('Animation', `Sampling clip "${sampler.name}" at default frame 0 (0.000s)`);
+  }
+
+  const { values, validMask } = sampleClipChannels(sampler, targetTime);
+  const eulerToQuat = sampler.eulerOrder === 'xyz' ? unityEulerXyzToQuat : unityEulerZxyToQuat;
   // 4. Populate pose map using pre-resolved bindings
   const pose: AnimPose = new Map();
   let resolvedCurves = 0;
@@ -240,7 +340,7 @@ export function samplePreparedPose(
     } else if (binding.attribute === 3 && n === 3) {
       entry.scale = [values[c], values[c + 1], values[c + 2]];
     } else if (binding.attribute === 4 && n === 3) {
-      entry.rot = unityEulerZxyToQuat(values[c], values[c + 1], values[c + 2]);
+      entry.rot = eulerToQuat(values[c], values[c + 1], values[c + 2]);
     }
   }
 

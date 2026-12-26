@@ -1,4 +1,4 @@
-import { Vec3, Quat } from './types';
+import type { Vec3, Quat } from './types';
 
 export function mat4Identity(): Float64Array {
   const m = new Float64Array(16);
@@ -86,6 +86,20 @@ export function unityEulerZxyToQuat(ex: number, ey: number, ez: number): Quat {
   ];
 }
 
+// Apply X, then Y, then Z to column vectors (qZ * qY * qX).
+export function unityEulerXyzToQuat(ex: number, ey: number, ez: number): Quat {
+  const h = Math.PI / 360;
+  const sx = Math.sin(ex * h), cx = Math.cos(ex * h);
+  const sy = Math.sin(ey * h), cy = Math.cos(ey * h);
+  const sz = Math.sin(ez * h), cz = Math.cos(ez * h);
+  return [
+    sx * cy * cz - cx * sy * sz,
+    cx * sy * cz + sx * cy * sz,
+    cx * cy * sz - sx * sy * cz,
+    cx * cy * cz + sx * sy * sz,
+  ];
+}
+
 export function normalizeQuat(q: number[] | Float64Array | Quat): Quat {
   const norm = Math.hypot(q[0], q[1], q[2], q[3]);
   if (norm <= 1e-12) return [0.0, 0.0, 0.0, 1.0];
@@ -96,10 +110,11 @@ export function interpScalarChannel(
   times: number[] | Float64Array,
   values: number[] | Float64Array,
   initialValue: number | null,
-  targetTime: number
+  targetTime: number,
+  coefficients?: Float64Array
 ): number | null {
   if (times.length === 0) return initialValue;
-  if (targetTime <= times[0] + 1e-12) return initialValue ?? values[0];
+  if (targetTime < times[0]) return initialValue ?? values[0];
   if (targetTime >= times[times.length - 1] - 1e-12) return values[values.length - 1];
 
   let l = 0;
@@ -115,6 +130,12 @@ export function interpScalarChannel(
   const v0 = values[idx - 1];
   const v1 = values[idx];
   if (Math.abs(t1 - t0) < 1e-12) return v1;
+  if (coefficients) {
+    // Each Unity streamed key stores a cubic in seconds since this key.
+    const k = (idx - 1) * 3;
+    const dt = targetTime - t0;
+    return ((coefficients[k] * dt + coefficients[k + 1]) * dt + coefficients[k + 2]) * dt + v0;
+  }
   const a = (targetTime - t0) / (t1 - t0);
   return (1.0 - a) * v0 + a * v1;
 }

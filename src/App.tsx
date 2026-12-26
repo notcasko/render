@@ -1,3 +1,6 @@
+import { supportsSequence, getSequenceTiming, resolveSequenceDimensions } from './engine/sequence';
+import { RenderPause } from './engine/playback';
+import type { SequenceTiming } from './engine/sequenceTiming';
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { Header } from './components/Header';
 import { ControlsPanel } from './components/ControlsPanel';
@@ -7,6 +10,7 @@ import { ServantSidebar } from './components/ServantSidebar';
 import { UndressModal } from './components/UndressModal';
 import { RenderPipeline } from './engine/pipeline';
 import { ClipInfo, LogEntry, RenderHistoryItem, RenderSettings, SelectionOptions, BoneBranchInfo, RootInfo, ClipSummary, AnimFormat } from './engine/types';
+import type { SequenceParts } from './engine/sequenceParts';
 import { TextureIsland } from './engine/textureIslands';
 import { DecodedTexture, decodedTextureToDataUrl } from './engine/unityBundle';
 
@@ -52,11 +56,20 @@ export const App: React.FC = () => {
   const [gifStartFrame, setGifStartFrame] = useState<number>(0);
   const [gifEndFrame, setGifEndFrame] = useState<number>(0);
   const [animFormat, setAnimFormat] = useState<AnimFormat>('webp');
-  const [webpLossless, setWebpLossless] = useState<boolean>(true);
+  const [webpMode, setWebpMode] = useState<boolean | undefined>(undefined);
   const [renderedAnimFormat, setRenderedAnimFormat] = useState<AnimFormat | null>(null);
   const [renderedFileSizeBytes, setRenderedFileSizeBytes] = useState<number | null>(null);
-  const [isSequenceResult, setIsSequenceResult] = useState<boolean>(false);
-  const [sequenceFrameCount, setSequenceFrameCount] = useState<number>(0);
+  const [isRenderingSequence, setIsRenderingSequence] = useState(false);
+  const frameLabel = useRef<HTMLSpanElement>(null);
+  const pause = useRef(new RenderPause());
+  const sequenceCanvas = useRef<HTMLCanvasElement>(null);
+  const [sequenceParts, setSequenceParts] = useState<SequenceParts | null>(null);
+  const [timing, setTiming] = useState<SequenceTiming | null>(null);
+  const [timingFailed, setTimingFailed] = useState(false);
+  const [sequenceCuts, setSequenceCuts] = useState<string[]>([]);
+  const [hasClipRender, setHasClipRender] = useState(false);
+  const [resultSequenceId, setResultSequenceId] = useState<string>();
+  const isSequenceResult = !!resultSequenceId;
 
   // Settings with hardcoded padFrac: 0.05 (Requirement #1) and yawDeg: 0 (Requirement #7)
   const [settings, setSettings] = useState<RenderSettings>({
@@ -102,6 +115,8 @@ export const App: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
 
   const pipelineRef = useRef<RenderPipeline>(new RenderPipeline());
+  const sequenceAvailable = supportsSequence(pipelineRef.current.getLoadedBundle());
+  const webpLossless = webpMode ?? !sequenceAvailable;
   const hasInitializedRef = useRef<boolean>(false);
   const lastClipRef = useRef<string>('');
 
@@ -133,8 +148,26 @@ export const App: React.FC = () => {
     []
   );
 
+  const loadTiming = useCallback(async () => {
+    const bundle = pipelineRef.current.getLoadedBundle();
+    if (!bundle?.sequenceId) return;
+    setTimingFailed(false);
+    try {
+      const loaded = await getSequenceTiming(bundle, addLog);
+      if (pipelineRef.current.getLoadedBundle() === bundle) setTiming(loaded);
+    } catch {
+      if (pipelineRef.current.getLoadedBundle() !== bundle) return;
+      setTimingFailed(true);
+      addLog('Animation', 'Unable to load the NP timeline or battle assets.', undefined, 'warn');
+    }
+  }, [addLog]);
+
   const processLoadedBundle = useCallback(
     (bundle: any) => {
+      setTiming(null);
+      setTimingFailed(false);
+      setSettings(prev => ({ ...prev, npPlayback: { speed: prev.npPlayback?.speed } }));
+      if (supportsSequence(bundle)) void loadTiming();
       setHasBundle(true);
       const rInfos: RootInfo[] = bundle.rootInfos || [];
       const cSummaries: ClipSummary[] = bundle.clipSummaries || [];
@@ -178,7 +211,7 @@ export const App: React.FC = () => {
       if (roots.length > 0) {
         setSelection((s) => ({ ...s, roots: [initialRoot], includeBones: [], excludeBones: [], excludedIslands: [] }));
       } else {
-        setSelection((s) => ({ ...s, includeBones: [], excludeBones: [], excludedIslands: [] }));
+        setSelection((s) => ({ ...s, roots: [], includeBones: [], excludeBones: [], excludedIslands: [] }));
       }
       setSettings((s) => ({ ...s, viewAxes: initialAxes }));
 
@@ -209,6 +242,9 @@ export const App: React.FC = () => {
       const textures: DecodedTexture[] = bundle.decodedTexturesList || (bundle.decodedTextures ? Array.from(bundle.decodedTextures.values()) : []);
       setBundleImages(textures);
       setSelectedImageName(null);
+      setSequenceParts(null);
+      setSequenceCuts([]);
+      setHasClipRender(false);
       setTextureIslands([]);
       setIsUndressModalOpen(false);
 
@@ -216,7 +252,7 @@ export const App: React.FC = () => {
       setBoneBranches(branches);
       lastClipRef.current = '';
     },
-    []
+    [loadTiming]
   );
 
   const handleSelectBundleImage = (imageName: string) => {
@@ -232,6 +268,7 @@ export const App: React.FC = () => {
     setRenderedDims({ width: tex.width, height: tex.height });
     setRenderedAnimFormat(null);
     setRenderedFileSizeBytes(estimateDataUrlBytes(url));
+    setResultSequenceId(undefined);
     setSelectedImageName(tex.name);
 
     addLog(
@@ -330,7 +367,6 @@ export const App: React.FC = () => {
 
     const activeSelection = overrideSelection || selection;
     setIsRendering(true);
-    setIsSequenceResult(false);
     setProgressPercent(5);
     setStageName(isFastPreviewOnly ? 'Rendering 256px Fast Preview' : 'Rendering Image');
 
@@ -401,6 +437,7 @@ export const App: React.FC = () => {
         setFastPreviewDataUrl(url);
         addLog('Preview', `256px Fast Preview updated in preview card: ${npId} (${selectedClip})`);
       } else {
+        setResultSequenceId(undefined);
         setFinalImageDataUrl(url);
         setViewportDisplayUrl(displayUrl);
         setStaticFallbackUrl(staticStillUrl || null);
@@ -409,14 +446,7 @@ export const App: React.FC = () => {
         setRenderedAnimFormat(result.isAnimated ? (result.animFormat || animFormat) : null);
         setRenderedFileSizeBytes(resolvedFileSizeBytes);
 
-        // Update texture islands for Undress modal
-        try {
-          const islands = pipelineRef.current.extractTextureIslandsForCurrent(activeSelection);
-          setTextureIslands(islands);
-        } catch (e: any) {
-          console.warn('Could not extract texture islands:', e);
-        }
-
+        setHasClipRender(true);
         const histId = `hist-${Date.now()}`;
         const item: RenderHistoryItem = {
           id: histId,
@@ -427,6 +457,7 @@ export const App: React.FC = () => {
           height: result.height,
           dataUrl: url,
           displayDataUrl: displayUrl,
+          playback: result.playback,
           thumbnailUrl: thumbUrl,
           isFastPreview: false,
           renderTimeMs: result.renderTimeMs,
@@ -460,55 +491,76 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRenderSequence = async () => {
-    if (!hasBundle || isRendering) return;
+  const handleRenderSequence = async (cutIds = sequenceCuts, shot?: { start: number; end: number }) => {
+    if (!sequenceAvailable || isRendering || isLoading) return;
+    const npId = pipelineRef.current.getLoadedBundle()?.sequenceId;
+    if (!npId) return;
+    const npPlayback = { ...settings.npPlayback, ...shot };
+    const dims = resolveSequenceDimensions(settings);
     setIsRendering(true);
-    setIsSequenceResult(true);
+    pause.current.set(false);
+    setIsRenderingSequence(true);
     setProgressPercent(0);
-    setStageName('Initializing Choreographed NP Sequence...');
-
+    setStageName('Loading NP sequence');
+    let thumbnail: string | undefined;
     try {
+      const hidden = new Set(cutIds);
+      const cuts = hidden.size ? sequenceParts?.getIslands().filter(part => hidden.has(part.id)) : undefined;
       const result = await pipelineRef.current.renderSequence(
-        {
-          ...settings,
-          animFormat,
-          webpLossless,
-        },
+        { ...settings, npPlayback, animFormat, webpLossless, webpQuality: 80 },
         (pct, stage) => {
           setProgressPercent(pct);
           setStageName(stage);
         },
         addLog,
-        (previewCanvas) => {
-          const previewUrl = previewCanvas.toDataURL('image/png');
-          setFastPreviewDataUrl(previewUrl);
+        (canvas) => { thumbnail = canvas.toDataURL('image/png'); },
+        trimTransparent,
+        async (pixels, frame) => {
+          if (pause.current.waiting) await pause.current.waiting;
+          const ctx = sequenceCanvas.current?.getContext('2d');
+          if (ctx) {
+            ctx.putImageData(new ImageData(pixels, dims.width, dims.height), 0, 0);
+            if (frameLabel.current) frameLabel.current.textContent = String(frame);
+          }
         },
-        trimTransparent
+        cuts
       );
+      if (pause.current.waiting) await pause.current.waiting;
 
       setRenderTimeMs(result.renderTimeMs);
       setFinalImageDataUrl(result.dataUrl);
       setViewportDisplayUrl(result.dataUrl);
-      setStaticFallbackUrl(null);
-      setIsViewportAnimated(true);
+      setStaticFallbackUrl(thumbnail ?? null);
+      setIsViewportAnimated(result.isAnimated);
       setRenderedDims({ width: result.width, height: result.height });
       setRenderedAnimFormat(result.animFormat);
       setRenderedFileSizeBytes(result.fileSizeBytes);
-      setSequenceFrameCount(result.frameCount || 96);
+      setSelectedImageName(null);
+      setResultSequenceId(npId);
+      setTiming(result.timing);
+      if (shot) setSettings(prev => ({ ...prev, npPlayback }));
+      const { start, end, speed, fps } = result.plan;
+      setSequenceParts(result.parts);
+      setSequenceCuts(cutIds);
 
       const histId = `hist-seq-${Date.now()}`;
       const item: RenderHistoryItem = {
         id: histId,
         timestamp: new Date().toLocaleTimeString(),
         npId,
-        clip: 'NP Sequence (All Acts)',
+        clip: `${shot ? selectedClip + ' + FX · ' : ''}NP ${start}–${end} · ${speed}× · ${fps} fps`,
+        npPlayback,
+        npWidescreen: settings.npWidescreen,
+        sequenceCuts: cutIds,
+        playback: result.playback,
+        npFrames: Array.from({ length: result.frameCount }, (_, i) => result.plan.frameAt(i)),
         width: result.width,
         height: result.height,
         dataUrl: result.dataUrl,
-        thumbnailUrl: fastPreviewDataUrl || result.dataUrl,
+        thumbnailUrl: thumbnail || result.dataUrl,
         isFastPreview: false,
         renderTimeMs: result.renderTimeMs,
-        isAnimated: true,
+        isAnimated: result.isAnimated,
         animFormat: result.animFormat,
         webpLossless,
         frameCount: result.frameCount,
@@ -522,11 +574,12 @@ export const App: React.FC = () => {
         undefined,
         'success',
         histId,
-        fastPreviewDataUrl || result.dataUrl
+        thumbnail || result.dataUrl
       );
     } catch (err: any) {
       addLog('Error', `Sequence render failed: ${err.message}`, undefined, 'error');
     } finally {
+      setIsRenderingSequence(false);
       setIsRendering(false);
       setProgressPercent(0);
       setStageName('');
@@ -534,11 +587,21 @@ export const App: React.FC = () => {
   };
 
   const handleSelectHistoryItem = (item: RenderHistoryItem) => {
+    setSelectedImageName(null);
+    const isSequence = item.id.startsWith('hist-seq-');
+    setResultSequenceId(isSequence ? item.npId : undefined);
+    if (isSequence && item.npId === pipelineRef.current.getLoadedBundle()?.sequenceId) {
+      setSequenceCuts(item.sequenceCuts ?? []);
+      setSettings(prev => ({
+        ...prev, width: item.width, height: item.width,
+        npWidescreen: item.npWidescreen, npPlayback: item.npPlayback,
+      }));
+    }
     setFinalImageDataUrl(item.dataUrl);
     setViewportDisplayUrl(item.displayDataUrl || item.dataUrl);
     setStaticFallbackUrl(item.thumbnailUrl || null);
     setIsViewportAnimated(Boolean(item.isAnimated));
-    setRenderedAnimFormat(item.isAnimated ? (item.animFormat || 'webp') : null);
+    setRenderedAnimFormat(isSequence || item.isAnimated ? (item.animFormat || 'webp') : null);
     setRenderedFileSizeBytes(item.fileSizeBytes ?? estimateDataUrlBytes(item.dataUrl));
     setRenderedDims({ width: item.width, height: item.height });
     setRenderTimeMs(item.renderTimeMs);
@@ -551,41 +614,55 @@ export const App: React.FC = () => {
   };
 
   const handleOpenUndressModal = () => {
-    let islands = textureIslands;
-    if (!islands || islands.length === 0) {
-      islands = pipelineRef.current.extractTextureIslandsForCurrent(selection);
+    try {
+      const islands = isSequenceResult
+        ? sequenceParts?.getIslands()
+        : pipelineRef.current.extractTextureIslandsForCurrent(selection);
+      if (!islands) return;
       setTextureIslands(islands);
+      setIsUndressModalOpen(true);
+    } catch (error) {
+      addLog('Error', `Could not load texture layers: ${error}`, undefined, 'error');
     }
-    setIsUndressModalOpen(true);
   };
 
   const handleApplyUndressAndRender = (newExcludedIds: string[]) => {
     setIsUndressModalOpen(false);
+    if (isSequenceResult) {
+      void handleRenderSequence(newExcludedIds);
+      return;
+    }
     const nextSelection = { ...selection, excludedIslands: newExcludedIds };
     setSelection(nextSelection);
     handleRender(false, nextSelection);
   };
 
-  const handleSavePng = () => {
-    if (!finalImageDataUrl) return;
+  const downloadUrl = (url: string, filename: string) => {
     const a = document.createElement('a');
-    a.href = finalImageDataUrl;
-    if (selectedImageName) {
-      a.download = `fgo_${npId || 'bundle'}_tex_${selectedImageName}.png`;
-    } else if (renderedAnimFormat === 'webp') {
-      a.download = isSequenceResult
-        ? `fgo_${npId || 'bundle'}_np_sequence.webp`
-        : `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.webp`;
-    } else if (renderedAnimFormat === 'apng') {
-      a.download = isSequenceResult
-        ? `fgo_${npId || 'bundle'}_np_sequence.png`
-        : `fgo_${npId}_${selectedClip}_apng_f${gifStartFrame}-${gifEndFrame}.png`;
-    } else {
-      a.download = `fgo_${npId}_${selectedClip}_${settings.width}x${settings.height}.png`;
-    }
+    a.href = url;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
+    a.remove();
+  };
+
+  const handleSavePng = () => {
+    if (!finalImageDataUrl) return;
+    let filename: string;
+    if (selectedImageName) {
+      filename = `fgo_${npId || 'bundle'}_tex_${selectedImageName}.png`;
+    } else if (renderedAnimFormat === 'webp') {
+      filename = isSequenceResult
+        ? `fgo_${resultSequenceId}_np_sequence.webp`
+        : `fgo_${npId}_${selectedClip}_f${gifStartFrame}-${gifEndFrame}.webp`;
+    } else if (renderedAnimFormat === 'apng') {
+      filename = isSequenceResult
+        ? `fgo_${resultSequenceId}_np_sequence.png`
+        : `fgo_${npId}_${selectedClip}_apng_f${gifStartFrame}-${gifEndFrame}.png`;
+    } else {
+      filename = `fgo_${npId}_${selectedClip}_${settings.width}x${settings.height}.png`;
+    }
+    downloadUrl(finalImageDataUrl, filename);
     const savedType = selectedImageName
       ? 'Texture PNG'
       : renderedAnimFormat === 'webp'
@@ -593,7 +670,7 @@ export const App: React.FC = () => {
       : renderedAnimFormat === 'apng'
       ? 'APNG'
       : 'PNG';
-    addLog('Done', `Saved ${savedType}: ${a.download}`, undefined, 'success');
+    addLog('Done', `Saved ${savedType}: ${filename}`, undefined, 'success');
   };
 
   // Initialization log (runs once on mount, guarded against React StrictMode double-fire)
@@ -606,6 +683,8 @@ export const App: React.FC = () => {
     );
   }, [addLog]);
 
+  const viewportDims = isRenderingSequence ? resolveSequenceDimensions(settings) : renderedDims;
+
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#0c0a0d] text-gray-200">
       {/* Top Header */}
@@ -615,23 +694,23 @@ export const App: React.FC = () => {
         isLoading={isLoading}
         isRendering={isRendering}
         progressPercent={progressPercent}
+        isRenderingSequence={isRenderingSequence}
         stageName={stageName}
         hasBundle={hasBundle}
-        hasRenderedImage={!!finalImageDataUrl}
+        hasRenderedImage={!isRenderingSequence && !!finalImageDataUrl}
         bundleImages={bundleImages}
-        selectedImageName={selectedImageName}
+        selectedImageName={isRenderingSequence ? null : selectedImageName}
         onSelectBundleImage={handleSelectBundleImage}
-        renderedAnimFormat={renderedAnimFormat}
-        isGifRange={Boolean((currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame) || isSequenceResult)}
-        frameCount={isSequenceResult ? (sequenceFrameCount || 96) : (gifEndFrame - gifStartFrame + 1)}
+        renderedAnimFormat={isRenderingSequence ? animFormat : renderedAnimFormat}
+        isGifRange={Boolean(currentClipInfo?.hasAnimation && gifEndFrame > gifStartFrame)}
+        frameCount={gifEndFrame - gifStartFrame + 1}
         animFormat={animFormat}
-        fileSizeBytes={renderedFileSizeBytes}
+        fileSizeBytes={isRenderingSequence ? null : renderedFileSizeBytes}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
         onDownloadAndLoad={handleDownloadAndLoad}
-        onLoadLocalFile={handleLoadLocalFile}
         onRender={handleRender}
-        onRenderSequence={handleRenderSequence}
+        onRenderSequence={sequenceAvailable ? () => handleRenderSequence() : undefined}
         onSavePng={handleSavePng}
       />
 
@@ -649,14 +728,18 @@ export const App: React.FC = () => {
         {/* Center Content: Canvas Viewport + Bottom Log Console */}
         <div className="flex flex-col flex-1 overflow-hidden">
           <CanvasViewport
+            sequenceCanvas={isRenderingSequence ? sequenceCanvas : null}
+            frameLabel={frameLabel}
+            renderPause={pause.current}
+            result={renderHistory.find(item => item.dataUrl === finalImageDataUrl)}
             finalImageDataUrl={finalImageDataUrl}
             displayImageUrl={viewportDisplayUrl}
             staticFallbackUrl={staticFallbackUrl}
             isAnimated={isViewportAnimated}
             isRendering={isRendering}
             renderTimeMs={renderTimeMs}
-            width={renderedDims.width}
-            height={renderedDims.height}
+            width={viewportDims.width}
+            height={viewportDims.height}
             npId={npId}
             onDownload={handleDownloadAndLoad}
           />
@@ -672,6 +755,13 @@ export const App: React.FC = () => {
 
         {/* Right Parameter Controls Sidebar (Requirement #2) */}
         <ControlsPanel
+          onLoadLocalFile={handleLoadLocalFile}
+          sequenceAvailable={sequenceAvailable}
+          onRenderShot={shot => handleRenderSequence(sequenceCuts, shot)}
+          timing={timing}
+          timingFailed={timingFailed}
+          retryTiming={loadTiming}
+          isRenderingSequence={isRenderingSequence}
           settings={settings}
           setSettings={setSettings}
           selection={selection}
@@ -687,7 +777,8 @@ export const App: React.FC = () => {
           clipInfo={currentClipInfo}
           boneBranches={boneBranches}
           hasBundle={hasBundle}
-          hasRenderedImage={Boolean(finalImageDataUrl)}
+          hasRenderedImage={isSequenceResult ? !!sequenceParts && resultSequenceId === pipelineRef.current.getLoadedBundle()?.sequenceId : hasClipRender && !selectedImageName}
+          sequenceCutCount={isSequenceResult ? sequenceCuts.length : undefined}
           onOpenUndressModal={handleOpenUndressModal}
           gifStartFrame={gifStartFrame}
           setGifStartFrame={setGifStartFrame}
@@ -696,6 +787,7 @@ export const App: React.FC = () => {
           fastPreviewDataUrl={fastPreviewDataUrl}
           onRenderFastPreview={() => handleRender(true)}
           onOpenPreviewInMain={(url) => {
+            setResultSequenceId(undefined);
             setFinalImageDataUrl(url);
             setViewportDisplayUrl(url);
             setStaticFallbackUrl(url);
@@ -708,18 +800,19 @@ export const App: React.FC = () => {
           animFormat={animFormat}
           setAnimFormat={setAnimFormat}
           webpLossless={webpLossless}
-          setWebpLossless={setWebpLossless}
+          setWebpLossless={setWebpMode}
           isRendering={isRendering}
           disabled={isLoading || isRendering}
         />
       </div>
 
-      {/* Undress / Cut Texture Parts Modal Window */}
+      {/* Undress / Cut Layers Modal Window */}
       <UndressModal
         isOpen={isUndressModalOpen}
         onClose={() => setIsUndressModalOpen(false)}
         islands={textureIslands}
-        excludedIslandIds={selection.excludedIslands || []}
+        isSequence={isSequenceResult}
+        excludedIslandIds={isSequenceResult ? sequenceCuts : selection.excludedIslands}
         onApplyAndRender={handleApplyUndressAndRender}
         isRendering={isRendering}
       />

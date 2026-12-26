@@ -35,7 +35,7 @@ import {
   WebpStreamEncoder,
 } from './animEncoder';
 import { extractTextureIslands, getExcludedTrianglesForEntry, TextureIsland } from './textureIslands';
-import { renderChoreographedSequence, SequenceResult } from './sequence';
+import { renderChoreographedSequence, SequenceResult, type SequenceRenderExtras } from './sequence';
 
 export class RenderPipeline {
   private preparedBundle: PreparedBundleData | null = null;
@@ -52,7 +52,8 @@ export class RenderPipeline {
     const fallbackTex = targetTex || this.preparedBundle.defaultTexture || Array.from(this.preparedBundle.decodedTextures.values())[0];
     if (!fallbackTex) return [];
 
-    const key = `${entries.map((e) => e.index).join(',')}_${fallbackTex.name}`;
+    const skipTwin = Boolean(selection?.textureName);
+    const key = `${entries.map((e) => e.index).join(',')}_${fallbackTex.name}_${skipTwin}`;
     if (this.cachedIslandsKey === key && this.cachedIslands.length > 0) {
       return this.cachedIslands;
     }
@@ -61,7 +62,8 @@ export class RenderPipeline {
       entries,
       this.preparedBundle.decodedTextures,
       fallbackTex,
-      this.preparedBundle.assetsByPid
+      this.preparedBundle.assetsByPid,
+      skipTwin
     );
     this.cachedIslandsKey = key;
     return this.cachedIslands;
@@ -310,6 +312,7 @@ export class RenderPipeline {
     webpLossless?: boolean;
     dataUrl?: string;
     displayDataUrl?: string;
+    playback?: import('./animEncoder').AnimationSource;
     staticPreviewRgba?: Uint8Array;
     staticPreviewWidth?: number;
     staticPreviewHeight?: number;
@@ -692,6 +695,7 @@ export class RenderPipeline {
       let outWidth = targetW;
       let outHeight = targetH;
       let animDataUrl = '';
+      let playback: import('./animEncoder').AnimationSource | undefined;
       let displayDataUrl: string | undefined;
       let fileByteLength = 0;
 
@@ -780,6 +784,7 @@ export class RenderPipeline {
           const encoded = await trimStream.finish(emitFinishProgress(`Finalizing ${fmtTag}`));
           fileByteLength = encoded.bytes.byteLength;
           animDataUrl = encoded.dataUrl;
+          playback = encoded.playback;
         } else if (animFormat === 'webp') {
           await emitProgress(92, 'Encoding Animated WebP');
           const encoded = await encodeWebpFrames(fallbackFrames, outWidth, outHeight, delayMs, {
@@ -788,23 +793,27 @@ export class RenderPipeline {
           });
           fileByteLength = encoded.bytes.byteLength;
           animDataUrl = encoded.dataUrl;
+          playback = encoded.playback;
         } else {
           await emitProgress(92, 'Encoding 32-bit Lossless Animated PNG (APNG)');
           const encoded = await encodeApngFrames(fallbackFrames, outWidth, outHeight, delayMs);
           fileByteLength = encoded.bytes.byteLength;
           animDataUrl = encoded.dataUrl;
+          playback = encoded.playback;
         }
 
         if (trimPreviewStream) {
           await emitProgress(99, 'Finalizing lightweight viewport preview');
           const prevEncoded = await trimPreviewStream.finish();
           displayDataUrl = prevEncoded.dataUrl;
+          playback = prevEncoded.playback;
         }
       } else if (animStream) {
         await emitProgress(92, `Finishing ${fmtTag} stream`);
         const encoded = await animStream.finish(emitFinishProgress(`Finalizing ${fmtTag}`));
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
+        playback = encoded.playback;
       } else if (animFormat === 'webp') {
         await emitProgress(92, 'Encoding Animated WebP');
         const encoded = await encodeWebpFrames(allFramesRgba, outWidth, outHeight, delayMs, {
@@ -813,18 +822,21 @@ export class RenderPipeline {
         });
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
+        playback = encoded.playback;
       } else {
         await emitProgress(92, 'Encoding 32-bit Lossless Animated PNG (APNG)');
         await yieldToMain();
         const encoded = await encodeApngFrames(allFramesRgba, outWidth, outHeight, delayMs);
         fileByteLength = encoded.bytes.byteLength;
         animDataUrl = encoded.dataUrl;
+        playback = encoded.playback;
       }
 
       if (previewStream) {
         await emitProgress(99, 'Finalizing lightweight viewport preview');
         const prevEncoded = await previewStream.finish();
         displayDataUrl = prevEncoded.dataUrl;
+        playback = prevEncoded.playback;
       }
       const encMs = performance.now() - tEncStart;
 
@@ -849,6 +861,7 @@ export class RenderPipeline {
         animFormat,
         webpLossless,
         dataUrl: animDataUrl,
+        playback,
         displayDataUrl,
         staticPreviewRgba: firstDisplayRgba || undefined,
         staticPreviewWidth: staticDisplayW || undefined,
@@ -1056,7 +1069,9 @@ export class RenderPipeline {
     onProgress?: ProgressCallback,
     log?: LogCallback,
     onPreview?: PreviewCallback,
-    trimTransparentOption: boolean = false
+    trimTransparentOption: boolean = false,
+    onFrame?: SequenceRenderExtras['onFrame'],
+    cuts?: TextureIsland[]
   ): Promise<SequenceResult> {
     if (!this.preparedBundle) {
       throw new Error('No bundle loaded to render sequence');
@@ -1067,7 +1082,8 @@ export class RenderPipeline {
       onProgress,
       log,
       onPreview,
-      trimTransparentOption
+      trimTransparentOption,
+      { onFrame, cuts }
     );
   }
 }

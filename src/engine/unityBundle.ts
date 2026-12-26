@@ -7,7 +7,9 @@ async function ensureTextureInit() {
   if (isTextureInit) return;
   const baseUrl = (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || './';
   const cleanBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-  const localWasmPath = `${cleanBase}wasm`;
+  const localWasmPath = typeof document === 'undefined'
+    ? `${cleanBase}wasm`
+    : new URL(`${cleanBase}wasm`, document.baseURI).href;
 
   try {
     await initTexture({ wasmPath: localWasmPath });
@@ -56,7 +58,15 @@ export interface DecodedTexture {
   dataUrl?: string;
 }
 
+// Packed clips omit Euler order. Keep the corresponding prefab rotations
+// alongside the paths so the sampler can check its interpretation.
+export class TransformPaths extends Map<number, string> {
+  readonly positions = new Map<string, [number, number, number]>();
+  readonly rotations = new Map<string, [number, number, number, number]>();
+}
+
 export interface PreparedBundleData {
+  sequenceId?: string;
   entries: RenderEntry[];
   clips: any[];
   textures: any[];
@@ -474,9 +484,14 @@ export async function parseUnityBundle(
   const clips: any[] = [];
   const textures: any[] = [];
   const transforms: any[] = [];
+  let sequenceId: string | undefined;
 
   for (const asset of env.assets()) {
     assetsByPid.set(asset.pathId, asset);
+    if (asset.type === 'AssetBundle') {
+      const name = String(asset.data?.assetBundleName || asset.name || '');
+      sequenceId = /^noblephantasm@(\d{6,7})\.unity3d$/i.exec(name)?.[1];
+    }
     if (asset.type === 'SkinnedMeshRenderer') smrs.push(asset);
     else if (asset.type === 'AnimationClip') clips.push(asset);
     else if (asset.type === 'Texture2D') textures.push(asset);
@@ -489,13 +504,17 @@ export async function parseUnityBundle(
   );
 
   // Build CRC32 path map
-  const pathMap = new Map<number, string>();
+  const pathMap = new TransformPaths();
   for (const tr of transforms) {
     const full = fullPathOfTransform(tr, assetsByPid);
     const rel = full.includes('/') ? full.slice(full.indexOf('/') + 1) : full;
     const c = crc32(rel);
     if (!pathMap.has(c) || full.startsWith('model/')) {
       pathMap.set(c, rel);
+      const pos = tr.data?.localPosition;
+      if (pos) pathMap.positions.set(rel, [pos.x, pos.y, pos.z]);
+      const q = tr.data?.localRotation;
+      if (q) pathMap.rotations.set(rel, [q.x, q.y, q.z, q.w]);
     }
   }
   log?.('Discovery', `CRC32 transform-path table built with ${pathMap.size} unique paths`);
@@ -600,6 +619,7 @@ export async function parseUnityBundle(
   }
 
   return {
+    sequenceId,
     entries,
     clips,
     textures,

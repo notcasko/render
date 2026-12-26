@@ -1,6 +1,17 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, X, ChevronDown, ChevronRight, RefreshCw, User, ArrowUpDown } from 'lucide-react';
 
+// Atlas assigns distinct classes to playable Beasts and numbered boss variants.
+const playableBeastClasses = new Set(['beast', 'beasteresh', 'unbeastolgamarie']);
+
+// Fold Latin accents for search while preserving marks in Japanese names.
+function searchKey(value = '') {
+  return value.toLowerCase().normalize('NFD')
+    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
+    .replace(/ð/g, 'd')
+    .replace(/ŋ/g, 'ng');
+}
+
 export interface ServantCostume {
   id: number;
   costumeCollectionNo: number;
@@ -122,15 +133,19 @@ export const ServantSidebar: React.FC<ServantSidebarProps> = ({
     let list = servants;
 
     if (selectedClass !== 'all') {
-      list = list.filter((s) => s.className?.toLowerCase() === selectedClass.toLowerCase());
+      const filter = selectedClass.toLowerCase();
+      list = list.filter((s) => {
+        const name = s.className?.toLowerCase();
+        return filter === 'beast' ? playableBeastClasses.has(name) : name === filter;
+      });
     }
 
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchKey(searchQuery.trim());
     if (q) {
       list = list.filter((s) => {
         const idMatch = String(s.id).includes(q);
-        const nameMatch = s.name?.toLowerCase().includes(q);
-        const origMatch = s.originalName?.toLowerCase().includes(q);
+        const nameMatch = searchKey(s.name).includes(q);
+        const origMatch = searchKey(s.originalName).includes(q);
         const costumeMatch = s.costume && Object.keys(s.costume).some((cId) => cId.includes(q));
         return idMatch || nameMatch || origMatch || costumeMatch;
       });

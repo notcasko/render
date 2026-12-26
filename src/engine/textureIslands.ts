@@ -1,9 +1,11 @@
 import { DecodedTexture, resolveEntrySubmeshTexture } from './unityBundle';
-import { RenderEntry, Tri, MeshData } from './types';
+import { RenderEntry, MeshData } from './types';
 import { parseMeshData } from './skinning';
 
 export interface TextureIsland {
   id: string; // e.g. "isl_0_12"
+  kind?: 'particle' | 'mesh';
+  sourcePath?: string;
   entryIndex: number;
   islandIndex: number;
   triCount: number;
@@ -146,7 +148,8 @@ export function extractTextureIslands(
   chosenEntries: RenderEntry[],
   decodedTextures: Map<string, DecodedTexture>,
   fallbackTex: DecodedTexture,
-  byId: Map<bigint, any>
+  byId: Map<bigint, any>,
+  skipTwinInheritance = false
 ): TextureIsland[] {
   const islands: TextureIsland[] = [];
 
@@ -159,8 +162,14 @@ export function extractTextureIslands(
     const rawMeshData: MeshData = parseMeshData(meshAsset);
     if (!rawMeshData.tris || rawMeshData.tris.length === 0) continue;
 
-    // Resolve texture (supports own material, inherited twin texture, or fallback)
-    const batchTex = resolveEntrySubmeshTexture(entry, 0, fallbackTex, decodedTextures, byId).texture;
+    // UV coordinates can overlap across atlas files. Keep each texture's
+    // adjacency separate while preserving the original flattened triangle IDs.
+    const textures: DecodedTexture[] = [];
+    const submeshes = rawMeshData.submeshTris?.length ? rawMeshData.submeshTris : [rawMeshData.tris];
+    submeshes.forEach((tris, index) => {
+      const { texture } = resolveEntrySubmeshTexture(entry, index, fallbackTex, decodedTextures, byId, skipTwinInheritance);
+      for (let i = 0; i < tris.length; i++) textures.push(texture);
+    });
 
     // Resolve bone names
     const bones: any[] = smr.data?.bones || [];
@@ -169,13 +178,19 @@ export function extractTextureIslands(
       const tr = byId.get(bRef.m_PathID);
       const goPid = tr?.data?.gameObject?.m_PathID;
       const go = goPid ? byId.get(goPid) : null;
-      boneNames.push(go?.name || '');
+      boneNames.push(go?.name || go?.data?.name || '');
     }
 
     // Build UV adjacency graph
-    const triAdj = new Map<number, number[]>();
+    const adjacency = new Map<DecodedTexture, Map<number, number[]>>();
     const numTris = rawMeshData.tris.length;
     for (let t = 0; t < numTris; t++) {
+      const texture = textures[t];
+      let triAdj = adjacency.get(texture);
+      if (!triAdj) {
+        triAdj = new Map();
+        adjacency.set(texture, triAdj);
+      }
       const [v0, v1, v2] = rawMeshData.tris[t];
       for (const v of [v0, v1, v2]) {
         const u = rawMeshData.uvs[v * 2];
@@ -196,6 +211,8 @@ export function extractTextureIslands(
 
     for (let t = 0; t < numTris; t++) {
       if (visited[t]) continue;
+      const batchTex = textures[t];
+      const triAdj = adjacency.get(batchTex)!;
       const comp: number[] = [];
       const queue: number[] = [t];
       visited[t] = 1;
@@ -307,4 +324,26 @@ export function getExcludedTrianglesForEntry(
   }
 
   return hasAny ? triSet : null;
+}
+
+export function matchingParts(parts: TextureIsland[], texture: string | null, query: string) {
+  const q = query.trim().toLowerCase();
+  return parts.filter(part =>
+    (texture === null || texture === part.textureName) &&
+    (!q || [part.internalName, part.rawBoneName, part.textureName, part.kind, part.sourcePath]
+      .some(value => value?.toLowerCase().includes(q)))
+  );
+}
+
+export function changePartVisibility(
+  hidden: ReadonlySet<string>,
+  displayed: TextureIsland[],
+  action: 'show' | 'hide' | 'invert',
+) {
+  const next = new Set(hidden);
+  for (const { id } of displayed) {
+    if (action === 'show' || (action === 'invert' && hidden.has(id))) next.delete(id);
+    else next.add(id);
+  }
+  return next;
 }

@@ -461,6 +461,7 @@ export function filterMeshDataByBones(
 }
 
 export interface PreparedEntryGeometry {
+  entryIndex: number;
   meshData: MeshData;
   boneTransforms: any[];
   vertCount: number;
@@ -509,6 +510,7 @@ export function prepareSceneGeometry(
     const vCount = meshData.verts.length / 3;
 
     preparedEntries.push({
+      entryIndex: entry.index,
       meshData,
       boneTransforms,
       vertCount: vCount,
@@ -519,6 +521,7 @@ export function prepareSceneGeometry(
       ? meshData.submeshTris
       : [meshData.tris];
 
+    let firstTriangle = 0;
     for (let subIdx = 0; subIdx < subLists.length; subIdx++) {
       const subTris = subLists[subIdx];
       if (subTris.length === 0) continue;
@@ -534,12 +537,17 @@ export function prepareSceneGeometry(
       );
 
       batches.push({
+        entryIndex: entry.index,
+        firstTriangle,
         tris: reindexedTris,
         texRgba: resolved.texture.rgba,
         texWidth: resolved.texture.width,
         texHeight: resolved.texture.height,
         label: resolved.label,
+        materialPid: (smr.data.materials?.[subIdx] ?? smr.data.materials?.[0])?.m_PathID,
+        sortingOrder: smr.data.sortingOrder ?? 0,
       });
+      firstTriangle += subTris.length;
     }
 
     partMeta.push({

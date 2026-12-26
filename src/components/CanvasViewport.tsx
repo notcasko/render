@@ -1,7 +1,13 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { playAnimation, type RenderPause } from '../engine/playback';
+import type { RenderHistoryItem } from '../engine/types';
+import React, { useLayoutEffect, useState, useRef, useEffect, useCallback } from 'react';
 import { ZoomIn, ZoomOut, Maximize2, Minimize2, Image as ImageIcon, Play, Pause } from 'lucide-react';
 
 interface CanvasViewportProps {
+  result?: RenderHistoryItem;
+  frameLabel: React.RefObject<HTMLSpanElement | null>;
+  renderPause: RenderPause;
+  sequenceCanvas: React.RefObject<HTMLCanvasElement | null> | null;
   finalImageDataUrl: string | null;
   displayImageUrl?: string | null;
   staticFallbackUrl?: string | null;
@@ -15,6 +21,7 @@ interface CanvasViewportProps {
 }
 
 export const CanvasViewport: React.FC<CanvasViewportProps> = ({
+  sequenceCanvas, result, frameLabel, renderPause,
   finalImageDataUrl,
   displayImageUrl,
   staticFallbackUrl,
@@ -31,18 +38,43 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [isFitMode, setIsFitMode] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const playbackCanvas = useRef<HTMLCanvasElement>(null);
+  const player = useRef<ReturnType<typeof playAnimation> | null>(null);
+  const [failedSource, setFailedSource] = useState<string>();
+  const source = !sequenceCanvas && result?.dataUrl !== failedSource ? result?.playback : undefined;
+  const hasContent = Boolean(sequenceCanvas || finalImageDataUrl);
   const dragStartRef = useRef({ x: 0, y: 0 });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setIsPaused(false);
-  }, [finalImageDataUrl]);
+    if (frameLabel.current) frameLabel.current.textContent = String(result?.npFrames?.[0] ?? '–');
+    if (sequenceCanvas) {
+      if (frameLabel.current) frameLabel.current.textContent = '–';
+      return () => renderPause.set(false);
+    }
+    const canvas = playbackCanvas.current;
+    if (!canvas || !source || !result) return;
+    player.current = playAnimation(canvas, source, index => {
+      if (frameLabel.current && result.npFrames) frameLabel.current.textContent = String(result.npFrames[index]);
+    }, () => setFailedSource(result.dataUrl));
+    return () => {
+      player.current?.dispose();
+      player.current = null;
+    };
+  }, [source, result, finalImageDataUrl, sequenceCanvas, frameLabel, renderPause]);
+
+  function togglePause() {
+    if (sequenceCanvas) renderPause.set(!isPaused);
+    else player.current?.setPaused(!isPaused);
+    setIsPaused(!isPaused);
+  }
 
   const effectivePreviewUrl = isAnimated
-    ? ((isPaused || isRendering) && staticFallbackUrl
+    ? (isRendering && staticFallbackUrl
         ? staticFallbackUrl
         : (displayImageUrl || finalImageDataUrl))
     : finalImageDataUrl;
-  const isSmoothScaledPreview = Boolean(isAnimated && displayImageUrl && displayImageUrl !== finalImageDataUrl);
+
 
   const calculateFitScale = useCallback(() => {
     if (!containerRef.current) return 1.0;
@@ -55,13 +87,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   // When a new final image arrives, fit to screen initially
   useEffect(() => {
-    if (finalImageDataUrl) {
+    if (hasContent) {
       const fit = calculateFitScale();
       setScale(fit);
       setPan({ x: 0, y: 0 });
       setIsFitMode(true);
     }
-  }, [finalImageDataUrl, calculateFitScale]);
+  }, [finalImageDataUrl, sequenceCanvas, calculateFitScale]);
 
   // Global window listeners for drag & drop so it never gets stuck (Requirement #3)
   useEffect(() => {
@@ -115,7 +147,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (!finalImageDataUrl) return;
+    if (!hasContent) return;
     if (e.button !== 0) return;
     setIsDragging(true);
     dragStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
@@ -129,7 +161,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent) => {
-    if (!finalImageDataUrl) return;
+    if (!hasContent) return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.1 : 0.9;
     setScale((prev) => Math.min(Math.max(prev * factor, 0.05), 10.0));
@@ -143,13 +175,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onMouseDown={handleMouseDown}
       onMouseEnter={handleMouseEnter}
       onWheel={handleWheel}
-      style={{ cursor: finalImageDataUrl ? (isDragging ? 'grabbing' : 'grab') : 'default' }}
+      style={{ cursor: hasContent ? (isDragging ? 'grabbing' : 'grab') : 'default' }}
     >
       {/* Background Checkerboard for Transparency */}
       <div className="absolute inset-0 opacity-20 pointer-events-none bg-[radial-gradient(#2d1f32_1px,transparent_1px)] [background-size:16px_16px]" />
 
       {/* Main Render View */}
-      {effectivePreviewUrl ? (
+      {sequenceCanvas || effectivePreviewUrl ? (
         <div
           className="relative flex items-center justify-center shadow-2xl"
           style={{
@@ -167,16 +199,28 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
             }}
           >
-            <img
-              src={effectivePreviewUrl}
-              alt="FGO Render Result"
-              style={{
-                width: `${width}px`,
-                height: `${height}px`,
-                imageRendering: scale > 1.2 ? 'pixelated' : 'auto',
-              }}
-              className="block pointer-events-none max-w-none"
-            />
+            {sequenceCanvas || source ? (
+              <canvas
+                ref={sequenceCanvas ?? playbackCanvas}
+                key={sequenceCanvas ? 'render' : result?.id}
+                width={source?.patches[0].nw ?? width}
+                height={source?.patches[0].nh ?? height}
+                aria-label={sequenceCanvas ? 'NP sequence render' : 'Animation playback'}
+                className="block max-w-none"
+                style={{ width, height, imageRendering: scale > 1.2 ? 'pixelated' : 'auto' }}
+              />
+            ) : (
+              <img
+                src={effectivePreviewUrl ?? undefined}
+                alt="FGO Render Result"
+                style={{
+                  width: `${width}px`,
+                  height: `${height}px`,
+                  imageRendering: scale > 1.2 ? 'pixelated' : 'auto',
+                }}
+                className="block pointer-events-none max-w-none"
+              />
+            )}
           </div>
         </div>
       ) : (
@@ -215,14 +259,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
       {/* Zoom / Viewport Controls with Reset Toggle (Requirement #6) */}
       <div className="absolute bottom-4 right-4 z-30 flex items-center bg-[#140f16]/95 backdrop-blur border border-[#3b2440] rounded-md overflow-hidden shadow-lg">
-        {isAnimated && staticFallbackUrl && (
+        {(sequenceCanvas || (result?.npFrames && (source || !isAnimated))) && (
+          <span className="px-2 text-[11px] font-mono tabular-nums text-rose-200 border-r border-[#3b2440]" title="NP source frame">
+            Frame <span ref={frameLabel} />
+          </span>
+        )}
+        {(sequenceCanvas || (isAnimated && source)) && (
           <button
-            onClick={() => setIsPaused((p) => !p)}
+            onClick={togglePause}
             className="flex items-center gap-1 p-1.5 px-2 hover:bg-[#221626] text-gray-200 border-r border-[#3b2440] text-[11px] font-mono transition-colors"
-            title={isPaused ? 'Resume animation playback' : 'Pause animation on frame 0'}
+            title={isPaused ? 'Resume animation playback' : 'Pause animation'}
           >
             {isPaused ? <Play className="w-3.5 h-3.5 text-emerald-400" /> : <Pause className="w-3.5 h-3.5 text-amber-400" />}
-            <span>{isPaused ? 'Play' : isSmoothScaledPreview ? 'Smooth' : 'Pause'}</span>
+            <span>{isPaused ? 'Play' : 'Pause'}</span>
           </button>
         )}
         <button
